@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net.Http;
 using System.Text;
@@ -458,7 +459,14 @@ public sealed class LlmService : ILlmService
         if (string.IsNullOrWhiteSpace(apiKey))
             return new LlmHealthResult(false, "未配置 API Key", IsConfigured: false);
 
-        var endpoint = BuildModelsEndpoint(string.IsNullOrWhiteSpace(baseUrl) ? s.LlmBaseUrl : baseUrl);
+        var resolvedBase = string.IsNullOrWhiteSpace(baseUrl) ? s.LlmBaseUrl : baseUrl;
+
+        // 明文 http 的非本机地址会把 Bearer Key 暴露在网络上：直接判为"不可用"，并说清改法
+        var unsafeReason = ApiEndpointSecurity.Validate(resolvedBase);
+        if (unsafeReason != null)
+            return new LlmHealthResult(false, unsafeReason);
+
+        var endpoint = BuildModelsEndpoint(resolvedBase);
 
         // 健康检查由主页每 30 秒轮询一次：旧实现每次都新建 HttpClient，
         // 等于每 30 秒白做一次 TCP+TLS 握手（还留下 TIME_WAIT 的 socket）。改用共享连接。
@@ -496,6 +504,10 @@ public sealed class LlmService : ILlmService
         var resolvedBase = string.IsNullOrWhiteSpace(baseUrl) ? s.LlmBaseUrl : baseUrl;
         if (string.IsNullOrWhiteSpace(resolvedBase))
             return new LlmModelsResult(Array.Empty<string>(), "请先填写 API 基础地址", IsOk: false);
+
+        var unsafeReason = ApiEndpointSecurity.Validate(resolvedBase);
+        if (unsafeReason != null)
+            return new LlmModelsResult(Array.Empty<string>(), unsafeReason, IsOk: false);
 
         var endpoint = BuildModelsEndpoint(resolvedBase);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(ModelListTimeoutSeconds));
@@ -581,6 +593,89 @@ public sealed class LlmService : ILlmService
             : resolved + "/v1/models";
     }
 
+    // ── 科目判别（v1.2：课表只填时间段，科目由模型判）────────────────
+
+    /// <summary>科目判别用的系统提示词（约束输出形态）。</summary>
+    internal const string SubjectSystemPrompt =
+        "你是课堂科目判别器。用户会给你一节课的转写片段与课件文字片段，" +
+        "你只输出这门课的学科名称，不要解释、不要标点、不要多余文字。";
+
+    /// <summary>
+    /// 判别这节课的科目（归一化见 <see cref="SubjectCatalog"/>）。
+    /// 返回归一化后的科目名；判别不出 / 模型不可用 / 未配置 Key 时返回 <c>null</c>——
+    /// 调用方据此保留「待识别」占位名，而不是猜一个学科。
+    /// 刻意不上抛异常：科目判别是锦上添花，不能因为它把整篇笔记搞成失败。
+    /// </summary>
+    public async Task<string?> DetectSubjectAsync(string transcript, string ocrText)
+    {
+        if (string.IsNullOrWhiteSpace(transcript) && string.IsNullOrWhiteSpace(ocrText))
+            return null;
+
+        var (key, baseUrl, model) = GetPrimaryConfig();
+        if (string.IsNullOrWhiteSpace(key))
+            return null;
+
+        try
+        {
+            var reply = await ChatAsync(key, baseUrl, model, SubjectSystemPrompt,
+                BuildSubjectPrompt(transcript, ocrText));
+            return SubjectCatalog.Normalize(reply);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[LlmService] 科目判别失败: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 组装科目判别提示词（纯函数，便于单测锁定"素材怎么截取、候选怎么给"）。
+    /// </summary>
+    internal static string BuildSubjectPrompt(string transcript, string ocrText)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("请判断下面这节课堂属于哪一门学科。");
+        sb.AppendLine($"内置学科：{SubjectCatalog.PromptCandidateList()}。");
+        sb.AppendLine("规则：");
+        sb.AppendLine("1. 只输出学科名（如「数学」），不要标点、不要句子、不要解释；");
+        sb.AppendLine("2. 若是内置学科之外的课（体育、音乐、美术、信息技术、自习等），直接输出该名称；");
+        sb.AppendLine("3. 素材不足以判断时，只输出「无法判断」。");
+        sb.AppendLine();
+
+        var transcriptExcerpt = SubjectExcerpt(transcript, 1200);
+        if (transcriptExcerpt.Length > 0)
+        {
+            sb.AppendLine("【课堂转写片段】");
+            sb.AppendLine(transcriptExcerpt);
+            sb.AppendLine();
+        }
+
+        var ocrExcerpt = SubjectExcerpt(ocrText, 600);
+        if (ocrExcerpt.Length > 0)
+        {
+            sb.AppendLine("【课件截图文字片段】");
+            sb.AppendLine(ocrExcerpt);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 取素材的头 + 中段：开头通常是"今天我们讲…"，中段能验证实际内容，尾部多是临下课噪声。
+    /// </summary>
+    private static string SubjectExcerpt(string? text, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var trimmed = text.Trim();
+        if (trimmed.Length <= maxChars) return trimmed;
+
+        int head = maxChars * 3 / 4;
+        int mid = maxChars - head;
+        int midStart = Math.Max(head + 1, trimmed.Length / 2 - mid / 2);
+        if (midStart + mid > trimmed.Length)
+            midStart = Math.Max(head, trimmed.Length - mid);
+        return trimmed[..head] + "\n……\n" + trimmed.Substring(midStart, Math.Min(mid, trimmed.Length - midStart));
+    }
+
     private (string Key, string BaseUrl, string Model) GetPrimaryConfig()
     {
         var s = AppSettings.Instance.Snapshot();
@@ -610,6 +705,11 @@ public sealed class LlmService : ILlmService
         if (string.IsNullOrWhiteSpace(apiKey))
             throw new LlmCallException("尚未配置 LLM API Key，请在「设置」中配置。",
                 isTransient: false, isConfigurationError: true);
+
+        // 明文 http + 非本机地址：拒绝发送，否则 Key 会以明文走网络（见 ApiEndpointSecurity）
+        var unsafeReason = ApiEndpointSecurity.Validate(baseUrl);
+        if (unsafeReason != null)
+            throw new LlmCallException(unsafeReason, isTransient: false, isConfigurationError: true);
 
         baseUrl = string.IsNullOrWhiteSpace(baseUrl) ? DefaultBaseUrl : baseUrl.TrimEnd('/');
         model = string.IsNullOrWhiteSpace(model) ? "deepseek-chat" : model;

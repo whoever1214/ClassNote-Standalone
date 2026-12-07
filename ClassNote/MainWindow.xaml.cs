@@ -130,7 +130,7 @@ public partial class MainWindow : Window
         if (HasVisibleSecondaryWindow())
         {
             ShowTrayBalloonIfHidden("定时记录已跳过",
-                $"检测到正在操作其它窗口，本次到点自动开始已跳过（{due[0].Entry.Course}）。");
+                $"检测到正在操作其它窗口，本次到点自动开始已跳过（{due[0].Entry.Describe()}）。");
             return;
         }
 
@@ -165,7 +165,7 @@ public partial class MainWindow : Window
             var micIds = audio.GetInputDeviceIds();
             if (micIds.Length == 0)
             {
-                ShowTrayBalloonIfHidden("定时记录已跳过", $"未检测到麦克风，「{entry.Course}」本次跳过。");
+                ShowTrayBalloonIfHidden("定时记录已跳过", $"未检测到麦克风，{entry.Describe()} 本次跳过。");
                 return;
             }
             // 设置为"混合"但设备已拔出时，把失效的麦克风 ID 去掉，由采集服务回退系统默认设备
@@ -176,18 +176,22 @@ public partial class MainWindow : Window
         try
         {
             var api = new ApiService();
-            var sessionId = await api.CreateSessionAsync(entry.Course, entry.Title);
+
+            // 课表只填时间段（v1.2）：会话先挂「待识别」占位科目，
+            // 录音结束后由 LLM 依据转写与课件内容判别科目并回写（见 SubjectCatalog / NoteProcessor）。
+            var sessionId = await api.CreateSessionAsync(SubjectCatalog.Pending, null);
 
             // 后台静默开始：主窗口保持原状态（隐藏/最小化都不唤出），
             // 录音页在隐藏窗口内导航即可 Loaded 并开始录音；用户下次打开主界面就能看到本次录音。
-            NavigateToRecordingPage(sessionId, entry.Course, config, autoStopAt: occ.End);
+            NavigateToRecordingPage(sessionId, SubjectCatalog.Pending, config, autoStopAt: occ.End);
             ShowTrayBalloonIfHidden("定时记录已自动开始",
-                $"{entry.WeekdayName} {entry.Course}（{occ.Start:HH:mm}–{occ.End:HH:mm}），" +
-                $"来源：{AudioSourceKinds.ToDisplayName(config.Source)}，到点自动结束。");
+                $"{entry.WeekdayName} {entry.TimeRange}，" +
+                $"来源：{AudioSourceKinds.ToDisplayName(config.Source)}，到点自动结束。" +
+                "科目将在录音结束后由 AI 判别。");
         }
         catch (Exception ex)
         {
-            ShowTrayBalloonIfHidden("定时记录启动失败", $"{entry.Course}：{ex.Message}");
+            ShowTrayBalloonIfHidden("定时记录启动失败", $"{entry.Describe()}：{ex.Message}");
         }
     }
 
@@ -215,14 +219,14 @@ public partial class MainWindow : Window
             if (finished != stop)
             {
                 ShowTrayBalloonIfHidden("定时记录已跳过",
-                    $"上一节录音仍在收尾，未开始「{next.Course}」；10 秒后会再试一次。");
+                    $"上一节录音仍在收尾，未开始 {next.Describe()}；10 秒后会再试一次。");
                 return false;
             }
 
             await stop;
 
             ShowTrayBalloonIfHidden("已结束上一节录音",
-                $"「{next.Course}」到点，上一节录音已自动结束并转入后台整理。");
+                $"{next.Describe()} 到点，上一节录音已自动结束并转入后台整理。");
 
             // 收尾是异步的：事件处理器从 UI 队列退回后 IsRecordingActive 才会变成 false。
             // 让出一次消息循环再判断，避免"刚停完又被自己判定为正在录音"。

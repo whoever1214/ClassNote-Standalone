@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -32,10 +33,11 @@ public interface INoteProcessor
     Task ProcessAsync(Guid sessionId, RecordingAudio? audio, IProgress<string>? progress = null);
 
     /// <summary>
-    /// 用库里**已保存的转写 + 截图**重新生成笔记（不重新转写、不重新 OCR）。
+    /// 用库里**已保存的转写 + 截图**重新生成笔记（不重新 OCR）。
     ///
     /// 这是笔记页「重新生成」按钮的实现：适合"换了模型 / 换了提示词 / 上次 LLM 失败"
-    /// 而素材已经转写好的场景。转写要几分钟到十几分钟，重生成不该再付一次。
+    /// 而素材已经转写好的场景。转写要几分钟到十几分钟，重生成不该再付一次——
+    /// 已有转写块会被装配器原样复用，只有缺失的块才用**仍留存的音频**补算（v1.2）。
     /// </summary>
     Task RegenerateAsync(Guid sessionId, IProgress<string>? progress = null);
 }
@@ -61,6 +63,28 @@ public sealed class NoteProcessor : INoteProcessor
     private readonly TranscriptAssembler? _assembler;
     private readonly BackgroundOcrQueue? _ocrQueue;
     private readonly Func<AppSettingsData> _settings;
+    private readonly ISubjectDetector _subjectDetector;
+
+    /// <summary>
+    /// 正在运行的管线数。课后处理与"失败自动重试"都会进来，
+    /// 后台重试服务据此避免与正在跑的管线抢 CPU/API。
+    /// </summary>
+    public static int ActivePipelines => Volatile.Read(ref _activePipelines);
+
+    private static int _activePipelines;
+
+    /// <summary>
+    /// 每个会话一把"管线锁"：同一节课不允许两条管线并行（见 <see cref="ProcessAsync"/>）。
+    /// 条目按会话数增长，数量级是几十，不做回收清理。
+    /// </summary>
+    private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> PipelineGates = new();
+
+    /// <summary>
+    /// 这节课此刻是否已有管线在跑。给 UI 用：用户点「重新生成」前先问一句，
+    /// 比"点了没反应"或在管线里被静默拒绝要好解释得多。
+    /// </summary>
+    public static bool IsPipelineBusy(Guid sessionId)
+        => PipelineGates.TryGetValue(sessionId, out var gate) && gate.CurrentCount == 0;
 
     /// <param name="stt">STT 实现（增量装配不可用时用它跑整文件）。</param>
     /// <param name="ocr">OCR 实现。</param>
@@ -71,9 +95,12 @@ public sealed class NoteProcessor : INoteProcessor
     /// 设置来源；为 null 时读进程级 <see cref="AppSettings.Instance"/>。
     /// 只为测试与批处理留的接缝——否则单测会去读用户真实的 settings.json。
     /// </param>
+    /// <param name="subjectDetector">
+    /// 科目判别器（课表不填科目，见 <see cref="SubjectCatalog"/>）；为 null 时走 LLM。
+    /// </param>
     public NoteProcessor(ISttService stt, IOcrService ocr, ILlmService llm,
         TranscriptAssembler? assembler = null, BackgroundOcrQueue? ocrQueue = null,
-        Func<AppSettingsData>? settingsProvider = null)
+        Func<AppSettingsData>? settingsProvider = null, ISubjectDetector? subjectDetector = null)
     {
         _stt = stt;
         _ocr = ocr;
@@ -81,6 +108,7 @@ public sealed class NoteProcessor : INoteProcessor
         _assembler = assembler;
         _ocrQueue = ocrQueue;
         _settings = settingsProvider ?? (() => AppSettings.Instance.Snapshot());
+        _subjectDetector = subjectDetector ?? new LlmSubjectDetector();
     }
 
     public async Task ProcessAsync(Guid sessionId, RecordingAudio? audio, IProgress<string>? progress = null)
@@ -94,31 +122,61 @@ public sealed class NoteProcessor : INoteProcessor
             return;
         }
 
-        repo.UpdateSessionStatus(sessionId, "processing");
+        // 一节课同时只能有一条管线在跑。
+        // 两条并发的来源都是真实存在的：后台 NoteRetryService 每分钟扫一次（一次可能跑十几分钟），
+        // 期间用户完全可能在笔记页点「重新生成」。并发的后果不只是白花一次 STT + LLM：
+        // 两条线都会 SaveNote（后写覆盖先写，好笔记可能被素材退化的兜底笔记盖掉），
+        // 而先完成的一条会 PurgeSessionMaterial 删掉另一条正在读的音频/转写。
+        var gate = PipelineGates.GetOrAdd(sessionId, _ => new SemaphoreSlim(1, 1));
+        if (!gate.Wait(0))
+        {
+            progress?.Report("这节课正在处理中，请等当前处理结束后再试。");
+            Debug.WriteLine($"[NoteProcessor] 会话 {sessionId} 已有管线在跑，本次跳过");
+            return;
+        }
 
-        var incremental = IncrementalTranscriptionHub.Get(sessionId);
         try
         {
-            await RunPipelineAsync(sessionId, session.Course, session.Title, audio, incremental, progress);
-        }
-        catch (Exception ex)
-        {
-            // 未预期异常也必须把会话推进到终态：否则会话会永远停在 processing，
-            // 主页持续轮询（bench BT-3 的"永久处理中"就是这条路径漏掉了）。
-            Debug.WriteLine($"[NoteProcessor] 管线异常: {ex}");
-            progress?.Report($"处理失败：{ex.Message}");
-            repo.UpdateSessionStatus(sessionId, "failed");
+            Interlocked.Increment(ref _activePipelines);
+            var incremental = IncrementalTranscriptionHub.Get(sessionId);
+            try
+            {
+                repo.UpdateSessionStatus(sessionId, "processing");
+                await RunPipelineAsync(sessionId, session.Course, session.Title, audio, incremental, progress);
+            }
+            catch (Exception ex)
+            {
+                // 未预期异常也必须把会话推进到终态：否则会话会永远停在 processing，
+                // 主页持续轮询（bench BT-3 的"永久处理中"就是这条路径漏掉了）。
+                // v1.2：这类失败保留原料并排进自动重试（见 NoteRetryService）。
+                Debug.WriteLine($"[NoteProcessor] 管线异常: {ex}");
+                progress?.Report($"处理失败：{ex.Message}");
+                RegisterFailure(sessionId, "处理过程异常：" + ex.Message, progress);
+            }
+            finally
+            {
+                // 计数器与注册表必须在**同一个** finally 里收尾：_activePipelines 是进程级闩锁，
+                // 漏减一次就会让 NoteRetryService 永久判定"有管线在跑"，自动重试静默失效。
+                Interlocked.Decrement(ref _activePipelines);
+                if (incremental != null)
+                    IncrementalTranscriptionHub.Unregister(sessionId);
+            }
         }
         finally
         {
-            if (incremental != null)
-                IncrementalTranscriptionHub.Unregister(sessionId);
+            gate.Release();
         }
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// 用库里**已保存的转写 + 截图**重新生成笔记（不重新做 OCR）。
+    ///
+    /// 这是笔记页「重新生成」按钮的实现：适合"换了模型 / 换了提示词 / 上次 LLM 失败"
+    /// 而素材已经转写好的场景。转写要几分钟到十几分钟，重生成不该再付一次——
+    /// 装配器会复用库里已有的块，只补算缺的那几块（音频也没了时就完全只用库里转写）。
+    /// </summary>
     public Task RegenerateAsync(Guid sessionId, IProgress<string>? progress = null)
-        => ProcessAsync(sessionId, audio: null, progress);
+        => ProcessAsync(sessionId, LocalRepository.Instance.LoadRecordingAudio(sessionId), progress);
 
     private async Task RunPipelineAsync(Guid sessionId, string course, string? title,
         RecordingAudio? audio, IncrementalTranscriptionSession? incremental, IProgress<string>? progress)
@@ -196,6 +254,41 @@ public sealed class NoteProcessor : INoteProcessor
             progress?.Report(transcriptGap);
         }
 
+        // 2.47 科目判别（v1.2）：课表只填时间段，科目由 LLM 依据素材判。
+        //      必须先于笔记生成——提示词与笔记标题都要用真实科目名。
+        //      判别不出就保留「待识别」：笔记照常生成，等下次重试再判。
+        if (SubjectCatalog.IsPending(course))
+        {
+            progress?.Report("正在判别这节课的科目…");
+            string? detected = null;
+            try
+            {
+                detected = await _subjectDetector.DetectAsync(transcript, ocrText);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[NoteProcessor] 科目判别失败: {ex.Message}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(detected))
+            {
+                course = detected!;
+                repo.UpdateSessionCourse(sessionId, course);
+                progress?.Report($"这节课的科目判别为「{course}」。");
+            }
+            else
+            {
+                progress?.Report("暂时判断不出科目，先记为「待识别」。");
+            }
+        }
+
+        // 这节课的音频里到底有没有人声：决定"转写为空"算不算失败（见 NoteRetryPolicy）
+        bool audioHadSamples = audio is { IsEmpty: false } &&
+                               audio.Files.Any(f => !string.IsNullOrEmpty(f.Path) &&
+                                                    System.IO.File.Exists(f.Path) &&
+                                                    HasAudioSamples(f.Path));
+        bool transcriptPresent = !string.IsNullOrWhiteSpace(transcript);
+
         // 2.5 素材检查：既没有转写、也没有截图文字时，**不调用 LLM**。
         //     否则会白跑一次模型调用（长课程还可能是几十段调用），换来的只是一篇空笔记。
         //     判定刻意是"素材完全为空"而不是"没录到声音"：只放课件的课（没人讲解）虽然没有声音，
@@ -203,7 +296,19 @@ public sealed class NoteProcessor : INoteProcessor
         if (string.IsNullOrWhiteSpace(transcript) && string.IsNullOrWhiteSpace(ocrText) && imageCount == 0)
         {
             progress?.Report("本次没有可整理的素材（未采集到声音，也没有可用截图），已跳过笔记生成。");
-            repo.UpdateSessionStatus(sessionId, "completed");
+
+            // 还有音频/截图在库里（典型：只是这次没转出来）→ 保留原料并排重试；
+            // 什么都没有 → 直接完成，别让一节"确实没内容"的课永远重试。
+            if (LocalRepository.Instance.HasSessionMaterial(sessionId))
+            {
+                RegisterFailure(sessionId,
+                    transcriptGap ?? "本次没有可整理的素材，稍后自动重试。", progress);
+            }
+            else
+            {
+                repo.ClearNoteRetry(sessionId);
+                repo.UpdateSessionStatus(sessionId, "completed");
+            }
             return;
         }
 
@@ -215,6 +320,10 @@ public sealed class NoteProcessor : INoteProcessor
             SessionId = sessionId,
             Title = title ?? course,
         };
+        bool noteGenerated = false;
+
+        // 失败是否为"重试也不会变"的配置类错误（未配 Key / 明文 http / 401 / 模型名不存在）
+        bool llmConfigurationError = false;
 
         try
         {
@@ -263,6 +372,7 @@ public sealed class NoteProcessor : INoteProcessor
                 summary.Append(transcriptGap);
 
             note.Summary = summary.Length > 0 ? summary.ToString() : null;
+            noteGenerated = true;
         }
         catch (Exception ex)
         {
@@ -271,30 +381,114 @@ public sealed class NoteProcessor : INoteProcessor
             note.ContentMarkdown = BuildFallbackNote(course, transcript, ocrText, imageCount);
             note.Summary = $"笔记生成失败：{ex.Message}"
                            + (transcriptGap != null ? "｜" + transcriptGap : "");
+
+            // 配置类错误（没配 Key / 明文 http / 401 / 模型名不存在）重试一万次也不会变：
+            // 只标记"别再自动重试"，原料照旧保留（用户改好配置后可以手动重新生成）。
+            llmConfigurationError = LlmService.IsConfigurationError(ex);
         }
 
         repo.SaveNote(note);
-        repo.UpdateSessionStatus(sessionId, "completed");
 
-        // 转写成功后就丢掉原始音频：重新生成笔记只需要"转写 + 截图"，
-        // 每节 40 分钟的 73 MB WAV 留着没有用处（用户可在设置里改为保留，见 ContentRetention）。
-        // ⚠️ 只在**转写非空**时删：STT 失败时音频是唯一的补救素材。
-        if (!string.IsNullOrWhiteSpace(transcript))
+        // 4. 收尾（v1.2 原料策略，见 NoteRetryPolicy）：
+        //    · 笔记真的生成成功，且没有"有音频却没转写出来"这种内容缺口
+        //      → 会话完成，**立刻删掉录音 / 截图 / 转写**，只留笔记；
+        //    · 否则 → 原料全部保留，登记下次自动重试时间。
+        if (NoteRetryPolicy.CanPurgeMaterial(noteGenerated, audioHadSamples, transcriptPresent))
         {
-            try
-            {
-                long freed = repo.DeleteSessionAudio(sessionId);
-                if (freed > 0)
-                    progress?.Report($"原始音频已删除（{freed / 1024.0 / 1024.0:0.#} MB），只保留转写与截图");
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[NoteProcessor] 删除原始音频失败: {ex.Message}");
-            }
+            repo.ClearNoteRetry(sessionId);
+            repo.UpdateSessionStatus(sessionId, "completed");
+            PurgeMaterialAfterSuccess(sessionId, progress);
+        }
+        else
+        {
+            RegisterFailure(sessionId,
+                noteGenerated
+                    ? "本次未取到转写（讲课内容可能缺失），原料已保留，稍后会自动重试转写与笔记生成。"
+                    : "笔记生成失败，原料已保留，稍后会自动重试。",
+                progress,
+                permanent: llmConfigurationError);
         }
 
         progress?.Report("完成");
     }
+
+    /// <summary>
+    /// 笔记成功后清理原料（录音 / 截图 / 转写）。失败只留痕：清理失败最多多占一点磁盘，
+    /// 下次启动的兜底清扫还会再试一次（见 <see cref="LocalRepository.PurgeLeftoverMaterialOfCompletedSessions"/>）。
+    /// </summary>
+    private static void PurgeMaterialAfterSuccess(Guid sessionId, IProgress<string>? progress)
+    {
+        try
+        {
+            var purged = LocalRepository.Instance.PurgeSessionMaterial(sessionId);
+            if (purged.FilesDeleted > 0)
+            {
+                progress?.Report(
+                    $"笔记已生成，原始录音与截图已删除（释放 {purged.BytesFreed / 1024.0 / 1024.0:0.#} MB）。");
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[NoteProcessor] 清理原料失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 登记一次失败：保留原料，按退避策略排下一次自动重试；
+    /// 次数用尽则停止自动重试（原料仍保留，用户可在笔记页手动重新生成）。
+    ///
+    /// 状态语义：
+    /// · <c>note_failed</c> —— 笔记还没生成好，软件还会自己再试；
+    /// · <c>failed</c> —— 已经不会再自动重试（次数用尽，或失败原因是配置错），需要用户处理。
+    /// </summary>
+    /// <param name="permanent">
+    /// 失败是"重试也不会变"的配置类错误（未配 Key / 明文 http / 401 / 模型名不存在）。
+    /// 这种情况一次就停：否则每轮重试都要把整节课的 STT 再跑一遍（40 分钟的课约 10 分钟 CPU），
+    /// 用户只是模型名打错一个字母，机器就要空转 8 轮才肯罢休。
+    /// </param>
+    private static void RegisterFailure(Guid sessionId, string reason,
+        IProgress<string>? progress, bool permanent = false)
+    {
+        var repo = LocalRepository.Instance;
+        try
+        {
+            if (permanent)
+            {
+                repo.AbandonNoteRetry(sessionId, NoteRetryPolicy.MaxAttempts);
+                repo.UpdateSessionStatus(sessionId, "failed");
+                progress?.Report($"{reason}这是配置问题，自动重试不会好转；" +
+                                 "请在「设置」里修正 API 地址 / Key / 模型名后，到笔记页手动「重新生成」。");
+                return;
+            }
+
+            int attempts = repo.GetNoteRetryAttempts(sessionId) + 1;
+            if (NoteRetryPolicy.CanRetry(attempts))
+            {
+                var delay = NoteRetryPolicy.DelayAfter(attempts);
+                repo.ScheduleNoteRetry(sessionId, attempts, DateTime.UtcNow.Add(delay));
+                repo.UpdateSessionStatus(sessionId, "note_failed");
+                progress?.Report($"{reason}（第 {attempts} 次未成功，{FormatDelay(delay)}后自动重试）");
+            }
+            else
+            {
+                repo.AbandonNoteRetry(sessionId, attempts);
+                repo.UpdateSessionStatus(sessionId, "failed");
+                progress?.Report($"{reason}已自动重试 {NoteRetryPolicy.MaxAttempts} 次，仍未成功；" +
+                                 "原料已保留，可在笔记页手动「重新生成」。");
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[NoteProcessor] 登记重试失败: {ex.Message}");
+            repo.UpdateSessionStatus(sessionId, "failed");
+        }
+    }
+
+    /// <summary>把退避时长说成人话（"3 分钟后" / "2 小时后"）。</summary>
+    private static string FormatDelay(TimeSpan delay)
+        => delay.TotalHours >= 1
+            ? $"{delay.TotalHours:0.#} 小时"
+            : $"{Math.Max(1, (int)Math.Round(delay.TotalMinutes))} 分钟";
 
     /// <summary>
     /// 逐路转写（**多路并行**）：每一路各自取用课堂期间已算好的块，只补算缺的部分。
@@ -313,7 +507,7 @@ public sealed class NoteProcessor : INoteProcessor
         {
             // 没有现场音频有两种情况，处理方式完全一样：读**库里已算好的转写**。
             //  · 「重新生成笔记」：素材早就转写好了，只是要换个模型/提示词重跑 LLM；
-            //  · 音频已被过期清理，但转写块还在（留存期内的常见情况）。
+            //  · 音频文件已不在（录音失败、或被用户手动清掉），但转写块还在。
             var stored = LocalRepository.Instance.ListStoredTranscripts(sessionId);
             foreach (var (source, text) in stored)
             {

@@ -57,6 +57,9 @@ internal static class Program
 
         var repo = LocalRepository.Instance;
         var scheduleBackup = repo.ListScheduleEntries();
+        // v1.2：课表不填科目，无法再按课程名认出"本次探针创建的会话"；
+        // 改为记录运行前已有的会话 Id，收尾时删掉多出来的那些。
+        var knownSessionIds = repo.ListSessions(1000).Select(s => s.Id).ToHashSet();
         Console.WriteLine($"[probe] 运行前课表 {scheduleBackup.Count} 条：" +
                           (scheduleBackup.Count == 0
                               ? "（空）"
@@ -64,9 +67,9 @@ internal static class Program
 
         if (args.Contains("--cleanup"))
         {
-            CleanupTestData(repo, scheduleBackup);
+            CleanupTestData(repo, scheduleBackup, knownSessionIds);
             try { if (settingsBackup != null) File.WriteAllText(settingsPath, settingsBackup); } catch { }
-            Console.WriteLine("[cleanup] 完成（已移除测试课表条目与测试会话）");
+            Console.WriteLine("[cleanup] 完成（已还原课表、移除测试会话）");
             return 0;
         }
 
@@ -92,6 +95,8 @@ internal static class Program
             Console.WriteLine($"[probe] in-memory ScheduleEnabled={scheduleEnabled}（settings.json 已立即还原）");
 
             // ── 2) 写入"下一分钟到点"的临时课表条目（--idle 时跳过）──
+            // v1.2：课表只有时间段，不再有科目；录像结束后的科目由 LLM 判别，
+            // 因此这里创建的会话科目会是「待识别」，清理时按"测试会话"的处理方式一并删除。
             var now = DateTime.Now;
             var trigger = now.AddMinutes(1);
             var startMin = trigger.Hour * 60 + trigger.Minute;
@@ -100,8 +105,6 @@ internal static class Program
                 WeekdayIndex = ScheduleEntry.WeekdayIndexOf(now.DayOfWeek),
                 StartMin = startMin,
                 EndMin = startMin + 10,
-                Course = TestCourse,
-                Title = "后台静默启动验证",
                 Enabled = true,
             };
             if (idleMode)
@@ -204,7 +207,7 @@ internal static class Program
         finally
         {
             // ── 5) 收尾：还原课表 + 清理测试会话与临时 WAV ──
-            CleanupTestData(repo, scheduleBackup);
+            CleanupTestData(repo, scheduleBackup, knownSessionIds);
             try { if (settingsBackup != null) File.WriteAllText(settingsPath, settingsBackup); } catch { }
         }
 
@@ -248,15 +251,19 @@ internal static class Program
         throw new FileNotFoundException($"未找到 {relativePath}（请在仓库内运行本探针）");
     }
 
-    /// <summary>移除测试课表条目、测试会话与临时 WAV；<paramref name="scheduleBackup"/> 为原始课表。</summary>
-    private static void CleanupTestData(LocalRepository repo, IReadOnlyList<ScheduleEntry> scheduleBackup)
+    /// <summary>
+    /// 还原课表、删除本次探针新建的会话与临时 WAV。
+    /// 会话靠"运行前的快照"识别（v1.2 课表不再有科目名，没法按课程名筛）。
+    /// </summary>
+    private static void CleanupTestData(LocalRepository repo, IReadOnlyList<ScheduleEntry> scheduleBackup,
+        IReadOnlySet<Guid> knownSessionIds)
     {
-        try { repo.ReplaceScheduleEntries(scheduleBackup.Where(e => e.Course != TestCourse)); }
+        try { repo.ReplaceScheduleEntries(scheduleBackup); }   // 整表覆盖回原样（临时条目自然消失）
         catch (Exception ex) { Console.WriteLine("[cleanup] 课表还原失败: " + ex.Message); }
 
         try
         {
-            foreach (var session in repo.ListSessions(50).Where(s => s.Course == TestCourse))
+            foreach (var session in repo.ListSessions(1000).Where(s => !knownSessionIds.Contains(s.Id)))
             {
                 var wav = Path.Combine(Path.GetTempPath(), $"classnote_{session.Id}.wav");
                 repo.DeleteSession(session.Id);

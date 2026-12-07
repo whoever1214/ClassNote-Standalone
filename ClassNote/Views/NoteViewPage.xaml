@@ -60,19 +60,16 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="FavoriteButton" Style="{StaticResource GhostButtonStyle}"
-                            Height="34" Click="FavoriteButton_Click"
-                            ToolTip="收藏后，这节的录音、转写与截图不再被自动清理">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock x:Name="FavoriteIcon" Text="&#xE734;" FontFamily="Segoe MDL2 Assets"
-                                       FontSize="12" Margin="0,0,6,0" VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding FavoriteButtonText}" FontSize="12" />
-                        </StackPanel>
-                    </Button>
-
+                    <!-- MinWidth 与主页工具栏同一约定：WPF 给按钮分配的宽度可能小于 DesiredSize，
+                         不设下限时中文文案会被截断（「导出 PDF」会变成「导出 PD」）。
+                         v1.2 去掉收藏按钮后，这里只剩重新生成 / 导出 PDF / 删除三颗。 -->
+                    <!-- IsEnabled 必须只由 ViewModel 决定（CanRegenerate && !IsRegenerating）：
+                         在 code-behind 里写 RegenerateButton.IsEnabled = ... 会把这个 OneWay 绑定
+                         取代掉，之后原料被清理时按钮再也不会变灰。 -->
                     <Button x:Name="RegenerateButton" Style="{StaticResource GhostButtonStyle}"
-                            Height="34" Margin="10,0,0,0" Click="RegenerateButton_Click"
-                            ToolTip="用已保存的转写与截图重新生成笔记（不会重新转写，也不重新录音）">
+                            Height="34" MinWidth="96" Click="RegenerateButton_Click"
+                            IsEnabled="{Binding IsRegenerateEnabled}"
+                            ToolTip="{Binding RegenerateHint}">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="12"
                                        Margin="0,0,6,0" VerticalAlignment="Center" />
@@ -81,7 +78,8 @@
                     </Button>
 
                     <Button Grid.Column="2" x:Name="ExportPdfButton" Style="{StaticResource PrimaryButtonStyle}"
-                            Height="34" Margin="10,0,0,0" VerticalAlignment="Center" Click="ExportPdfButton_Click"
+                            Height="34" MinWidth="100" Margin="10,0,0,0" VerticalAlignment="Center"
+                            Click="ExportPdfButton_Click"
                             ToolTip="导出为 PDF 保存到桌面">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE792;" FontFamily="Segoe MDL2 Assets" FontSize="12"
@@ -92,7 +90,7 @@
                 </StackPanel>
 
                 <Button Grid.Column="3" x:Name="DeleteButton" Style="{StaticResource DangerGhostButtonStyle}"
-                        Width="74" Margin="10,0,0,0" VerticalAlignment="Center"
+                        Width="80" Margin="10,0,0,0" VerticalAlignment="Center"
                         Click="DeleteButton_Click" ToolTip="删除这条课堂记录">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="&#xE74D;" FontFamily="Segoe MDL2 Assets" FontSize="12"

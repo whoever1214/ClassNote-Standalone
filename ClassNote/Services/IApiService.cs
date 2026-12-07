@@ -16,16 +16,17 @@ public interface IApiService
     /// <summary>删除一个会话及其全部关联数据（本地）。</summary>
     Task DeleteSessionAsync(Guid id);
 
-    /// <summary>收藏 / 取消收藏：收藏后这节的音频、转写、截图永久保留。</summary>
-    Task SetSessionFavoriteAsync(Guid id, bool favorite);
-
-    /// <summary>当前收藏状态。</summary>
-    Task<bool> IsSessionFavoriteAsync(Guid id);
     Task UploadScreenshotAsync(Guid sessionId, int seqNo, double timestamp, string type, byte[] imageData, string? url);
     Task<AudioUploadInitResult> InitAudioUploadAsync(Guid sessionId, int fileSize, string filename);
     Task UploadAudioPartAsync(string uploadId, int partNumber, byte[] data);
     Task CompleteAudioUploadAsync(Guid sessionId, string uploadId);
     Task<Note?> GetNoteAsync(Guid sessionId);
+
+    /// <summary>
+    /// 这节课是否还留着可重新生成笔记的原料（录音 / 截图 / 转写）。
+    /// v1.2 起笔记生成成功就立刻清理原料，因此笔记页要据此禁用「重新生成」。
+    /// </summary>
+    Task<bool> HasMaterialAsync(Guid sessionId);
 
     /// <summary>导出课堂笔记为 Markdown 文本（单机模式：本地渲染，不再调用服务端 PDF）。</summary>
     Task<byte[]?> ExportNotePdfAsync(Guid sessionId);

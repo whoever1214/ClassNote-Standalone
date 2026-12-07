@@ -1,15 +1,15 @@
 using System.Windows;
-using System.Windows.Controls;
 using ClassNote.Models;
 using ClassNote.Services;
-using ClassNote.ViewModels;
 
 namespace ClassNote.Views;
 
 /// <summary>
 /// 「课程安排」编辑窗口 —— 每周课表唯一的编辑入口。
-/// 以列表形式维护条目（星期 → 时间排序），添加/修改经 ScheduleEntryDialog 单条编辑，
+/// 以列表形式维护**时间段**（星期 → 时间排序），添加/修改经 ScheduleEntryDialog 单条编辑，
 /// 支持就地停用/启用与删除；点「保存课表」才整体写回 SQLite（取消则全部丢弃）。
+///
+/// v1.2 起条目里没有科目：用户只录时间段，科目由 LLM 在录音结束后判别。
 /// </summary>
 public partial class ScheduleEditorWindow : Window
 {
@@ -19,10 +19,9 @@ public partial class ScheduleEditorWindow : Window
     private sealed class Row
     {
         public required ScheduleEntry Entry { get; init; }
-        public string Course => Entry.Course;
-        public string? Title => Entry.Title;
         public string WeekdayShort => ScheduleEntry.Weekdays[Entry.WeekdayIndex];
-        public string TimeRangeText => $"{ScheduleEntry.FormatClock(Entry.StartMin)}–{ScheduleEntry.FormatClock(Entry.EndMin)}";
+        public string TimeRangeText => Entry.TimeRange;
+        public string DurationText => $"时长 {Entry.EndMin - Entry.StartMin} 分钟";
         public string ToggleLabel => Entry.Enabled ? "停用" : "启用";
         public bool DisabledBadgeVisible => !Entry.Enabled;
     }
@@ -33,8 +32,6 @@ public partial class ScheduleEditorWindow : Window
         _entries = entries.ToList();
         RefreshRows();
     }
-
-    private static string[] CourseSuggestions => MainViewModel.DefaultCourses;
 
     private void RefreshRows()
     {
@@ -48,7 +45,7 @@ public partial class ScheduleEditorWindow : Window
         HelpBanner.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         CountText.Text = rows.Count == 0
             ? ""
-            : $"共 {rows.Count} 节 · 启用 {rows.Count(e => e.Entry.Enabled)} 节";
+            : $"共 {rows.Count} 个时间段 · 启用 {rows.Count(e => e.Entry.Enabled)} 个";
     }
 
     private Row? RowOf(object sender)
@@ -56,7 +53,7 @@ public partial class ScheduleEditorWindow : Window
 
     private void AddButton_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new ScheduleEntryDialog(null, 0, 8 * 60, _entries, CourseSuggestions)
+        var dialog = new ScheduleEntryDialog(null, 0, 8 * 60, _entries)
         {
             Owner = this,
         };
@@ -74,8 +71,7 @@ public partial class ScheduleEditorWindow : Window
         if (RowOf(sender) is not { } row)
             return;
         var entry = row.Entry;
-        var dialog = new ScheduleEntryDialog(entry, entry.WeekdayIndex, entry.StartMin,
-            _entries, CourseSuggestions)
+        var dialog = new ScheduleEntryDialog(entry, entry.WeekdayIndex, entry.StartMin, _entries)
         {
             Owner = this,
         };
@@ -108,8 +104,8 @@ public partial class ScheduleEditorWindow : Window
         if (RowOf(sender) is not { } row)
             return;
         var confirm = MessageBox.Show(
-            $"删除「{row.Entry.Course}」（{row.WeekdayShort} {row.TimeRangeText}）这条课表？",
-            "删除课表条目",
+            $"删除「{row.Entry.Describe()}」这个时间段？",
+            "删除时间段",
             MessageBoxButton.OKCancel,
             MessageBoxImage.Warning);
         if (confirm != MessageBoxResult.OK)
@@ -135,7 +131,7 @@ public partial class ScheduleEditorWindow : Window
             if (clash != null)
             {
                 MessageBox.Show(
-                    $"「{entry.Course}」与「{clash.Course}」在{entry.WeekdayName}时间重叠，" +
+                    $"「{entry.Describe()}」与「{clash.Describe()}」时间重叠，" +
                     $"无法保存。请先调整时间。",
                     "课表无效", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;

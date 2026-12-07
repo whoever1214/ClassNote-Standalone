@@ -83,6 +83,7 @@
         <StackPanel Grid.Row="0" Margin="0,0,0,14">
             <TextBlock Text="设置" FontSize="17" FontWeight="Bold" Margin="0,0,0,4" />
             <TextBlock Text="API 配置用于生成笔记；OCR 决定截图文字怎么识别；录音设置决定录下哪些声音。全部配置仅保存在本机。" FontSize="12"
+                       TextWrapping="Wrap"
                        Foreground="{StaticResource TextSecondaryBrush}" />
         </StackPanel>
 
@@ -100,7 +101,29 @@
 
                         <TextBlock Text="LLM API Key" FontSize="12"
                                    Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
-                        <TextBox x:Name="ApiKeyBox" Margin="0,0,0,14" LostFocus="ApiKeyBox_LostFocus" />
+                        <!-- 默认掩码显示：教室一体机 / 投屏时旁人看不到 Key。
+                             「显示」勾选后切到明文输入框（两个控件内容由 code-behind 同步）。 -->
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0">
+                                <PasswordBox x:Name="ApiKeyMasked" PasswordChar="●"
+                                             LostFocus="ApiKeyBox_LostFocus"
+                                             PasswordChanged="ApiKeyMasked_PasswordChanged" />
+                                <TextBox x:Name="ApiKeyPlain" Visibility="Collapsed"
+                                         LostFocus="ApiKeyBox_LostFocus"
+                                         TextChanged="ApiKeyPlain_TextChanged" />
+                            </Grid>
+                            <CheckBox x:Name="ShowKeyCheck" Grid.Column="1" Content="显示" FontSize="12"
+                                      VerticalAlignment="Center" Margin="10,0,0,0"
+                                      Checked="ShowKeyCheck_Changed" Unchecked="ShowKeyCheck_Changed"
+                                      ToolTip="勾选后以明文显示 Key（默认掩码，避免旁人看到）" />
+                        </Grid>
+                        <TextBlock FontSize="11" Foreground="{StaticResource TextHintBrush}"
+                                   TextWrapping="Wrap" Margin="2,6,0,14"
+                                   Text="Key 以 Windows DPAPI（当前用户 + 本应用专属熵）加密保存，磁盘上不是明文；也只会发给上面填写的地址。" />
 
                         <Grid Margin="0,0,0,6">
                             <TextBlock Text="模型名称" FontSize="12"
@@ -189,14 +212,13 @@
 
                         <Rectangle Height="1" Fill="{StaticResource BorderBrush}" Margin="0,4,0,16" />
 
-                        <TextBlock Text="原料留存（天）" FontSize="12"
+                        <TextBlock Text="原料（录音 / 截图 / 转写）什么时候删" FontSize="12"
                                    Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
-                        <TextBox x:Name="RetentionDaysBox" Width="72" HorizontalAlignment="Left" Margin="0,0,0,4" />
                         <TextBlock FontSize="11" Foreground="{StaticResource TextHintBrush}"
-                                   TextWrapping="Wrap" Margin="2,0,0,14"
-                                   Text="笔记始终保留；这里清理的是原料（录音、截图、转写）。非收藏的课超过这个天数后，音频与截图会被删除、转写也会清掉。收藏的课永不清理；语音识别没成功的课也不清理（音频是唯一能补救的素材）。填 0 = 不自动清理。默认 7 天。" />
+                                   TextWrapping="Wrap" Margin="2,0,0,0"
+                                   Text="笔记一旦生成成功，这一节课的录音、截图与转写就会立即删除，只保留笔记本身（一节课原料约 130 MB，留着没有用处）。笔记生成失败时原料全部保留，软件会自动重试生成，成功后再清理。" />
 
-                        <Rectangle Height="1" Fill="{StaticResource BorderBrush}" Margin="0,4,0,16" />
+                        <Rectangle Height="1" Fill="{StaticResource BorderBrush}" Margin="0,16,0,16" />
 
                         <CheckBox x:Name="TouchOptimizationsCheck"
                                   Content="触摸屏优化（一体机 / 触摸屏建议保持勾选）"

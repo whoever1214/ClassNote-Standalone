@@ -150,7 +150,7 @@
                         <Button Content="定时记录" Style="{StaticResource GhostButtonStyle}" Height="38"
                                 MinWidth="92"
                                 Margin="8,0,0,0" Click="ScheduleButton_Click"
-                                ToolTip="每周课表：到点自动开始录音" />
+                                ToolTip="每周课表：到点自动开始录音（只填时间段，科目由 AI 判别）" />
                         <Button Content="设置" Style="{StaticResource GhostButtonStyle}" Height="38"
                                 MinWidth="68"
                                 Margin="8,0,0,0" Click="SettingsButton_Click"
@@ -263,12 +263,9 @@
                                                        Foreground="{StaticResource TextSecondaryBrush}" />
                                         </Border>
 
-                                        <!-- 标题前带收藏角标（未收藏时 FavoriteMark 为空串，不占视觉位置） -->
+                                        <!-- 标题（单行省略）：科目在左侧胶囊里，这里只放标题 -->
                                         <StackPanel Grid.Column="2" Orientation="Horizontal"
                                                     VerticalAlignment="Center" Margin="0,0,8,0">
-                                            <TextBlock Text="{Binding FavoriteMark}" FontSize="13"
-                                                       Foreground="#E8A33D" Margin="0,0,4,0"
-                                                       VerticalAlignment="Center" />
                                             <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="13"
                                                        TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                         </StackPanel>

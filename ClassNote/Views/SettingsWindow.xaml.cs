@@ -21,8 +21,22 @@ public partial class SettingsWindow : Window
 {
     /// <summary>线程内共享的模型列表缓存：同一供应商不必每次打开设置都重新拉一遍。</summary>
     private static string _cachedBaseUrl = "";
-    private static string _cachedApiKey = "";
+
+    /// <summary>
+    /// 缓存对应的 Key **指纹**（SHA-256），而不是明文 Key。
+    /// 旧实现把明文 Key 存在静态字段里，于是它会在整个进程生命周期内一直驻留内存
+    /// （静态字段比窗口活得久，也不随窗口关闭被回收）——换成指纹后，缓存校验仍然准确，
+    /// 但进程里不再有第二份长期存活的明文 Key。
+    /// </summary>
+    private static string _cachedKeyFingerprint = "";
+
     private static IReadOnlyList<string> _cachedModels = Array.Empty<string>();
+
+    /// <summary>当前界面上填写的 API Key（明文只在内存里，掩码框/明文框都同步到它）。</summary>
+    private string _apiKey = "";
+
+    /// <summary>同步两个输入控件时抑制回调，避免互相触发。</summary>
+    private bool _syncingKeyBoxes;
 
     private readonly string[] _micIds;
     private readonly string[] _micNames;
@@ -39,7 +53,8 @@ public partial class SettingsWindow : Window
 
         var s = AppSettings.Instance.Snapshot();
         BaseUrlBox.Text = s.LlmBaseUrl;
-        ApiKeyBox.Text = s.LlmApiKey;
+        _apiKey = s.LlmApiKey;
+        SyncKeyBoxes();
         ModelCombo.Text = s.LlmModel;
         TimeoutBox.Text = (s.LlmTimeoutSeconds > 0 ? s.LlmTimeoutSeconds : LlmService.DefaultTimeoutSeconds).ToString();
 
@@ -82,9 +97,6 @@ public partial class SettingsWindow : Window
         ClassroomTranscriptionCombo.SelectedIndex =
             (int)ClassroomTranscriptionModes.FromStorage(s.ClassroomTranscription);
 
-        // 原料留存天数（笔记始终保留，这里清理的是音频/截图/转写）
-        RetentionDaysBox.Text = s.ContentRetentionDays.ToString();
-
         // 触摸屏优化（一体机 / 触摸屏）：默认开。关掉后长按不再等同于右键，
         // 因此文案里必须说清楚代价（没有鼠标就再也调不出右键菜单）。
         TouchOptimizationsCheck.IsChecked = s.TouchOptimizations;
@@ -113,6 +125,63 @@ public partial class SettingsWindow : Window
     private AudioSourceKind SelectedSource
         => (AudioSourceKind)Math.Max(0, SourceCombo.SelectedIndex);
 
+    // ── API Key 输入（掩码 / 明文双控件）──────────────────────
+
+    /// <summary>当前填写的 API Key（去掉首尾空白）。</summary>
+    private string CurrentApiKey => (_apiKey ?? "").Trim();
+
+    private string CurrentBaseUrl => (BaseUrlBox.Text ?? "").Trim();
+
+    /// <summary>把内存中的 Key 同步到两个输入控件（掩码框与明文框）。</summary>
+    private void SyncKeyBoxes()
+    {
+        _syncingKeyBoxes = true;
+        try
+        {
+            if (!string.Equals(ApiKeyMasked.Password, _apiKey, StringComparison.Ordinal))
+                ApiKeyMasked.Password = _apiKey;
+            if (!string.Equals(ApiKeyPlain.Text, _apiKey, StringComparison.Ordinal))
+                ApiKeyPlain.Text = _apiKey;
+        }
+        finally
+        {
+            _syncingKeyBoxes = false;
+        }
+    }
+
+    private void ApiKeyMasked_PasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (_syncingKeyBoxes) return;
+        _apiKey = ApiKeyMasked.Password ?? "";
+    }
+
+    private void ApiKeyPlain_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncingKeyBoxes) return;
+        _apiKey = ApiKeyPlain.Text ?? "";
+    }
+
+    /// <summary>
+    /// 「显示」勾选切换：默认只显示 ●●●，避免教室一体机投屏时旁人看到 Key。
+    /// 切换前先把两边内容对齐，避免"在掩码框里改了一半再点到明文框"丢字符。
+    /// </summary>
+    private void ShowKeyCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        bool show = ShowKeyCheck.IsChecked == true;
+        SyncKeyBoxes();
+        ApiKeyMasked.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+        ApiKeyPlain.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (show)
+        {
+            ApiKeyPlain.Focus();
+            ApiKeyPlain.CaretIndex = ApiKeyPlain.Text.Length;
+        }
+        else
+        {
+            ApiKeyMasked.Focus();
+        }
+    }
+
     // ── 模型列表 ─────────────────────────────────────────────
 
     /// <summary>把缓存/已保存的模型填进下拉框（保证当前配置的模型一定在候选里）。</summary>
@@ -131,8 +200,9 @@ public partial class SettingsWindow : Window
     /// <summary>缓存是否对应当前的地址 + Key（Key 变了说明可能换了供应商）。</summary>
     private bool IsCacheValid()
         => _cachedModels.Count > 0
-           && string.Equals(_cachedBaseUrl, BaseUrlBox.Text.Trim(), StringComparison.OrdinalIgnoreCase)
-           && string.Equals(_cachedApiKey, ApiKeyBox.Text.Trim(), StringComparison.Ordinal);
+           && string.Equals(_cachedBaseUrl, CurrentBaseUrl, StringComparison.OrdinalIgnoreCase)
+           && string.Equals(_cachedKeyFingerprint, DpapiKeyProtector.Fingerprint(CurrentApiKey),
+               StringComparison.Ordinal);
 
     private void ApplyModels(IReadOnlyList<string> models, string? hint)
     {
@@ -161,7 +231,10 @@ public partial class SettingsWindow : Window
     {
         if (IsCacheValid() || _modelsLoading)
             return;
-        if (string.IsNullOrWhiteSpace(BaseUrlBox.Text) || string.IsNullOrWhiteSpace(ApiKeyBox.Text))
+        if (string.IsNullOrWhiteSpace(CurrentBaseUrl) || string.IsNullOrWhiteSpace(CurrentApiKey))
+            return;
+        // 明文 http 的非本机地址直接不发起请求：连测试都不该把 Key 明文发出去
+        if (!ApiEndpointSecurity.IsSafe(CurrentBaseUrl))
             return;
         _autoFetchTimer.Stop();
         _autoFetchTimer.Start();
@@ -175,7 +248,7 @@ public partial class SettingsWindow : Window
     {
         if (_modelsLoading || IsCacheValid())
             return;
-        if (string.IsNullOrWhiteSpace(BaseUrlBox.Text) || string.IsNullOrWhiteSpace(ApiKeyBox.Text))
+        if (string.IsNullOrWhiteSpace(CurrentBaseUrl) || string.IsNullOrWhiteSpace(CurrentApiKey))
             return;
         await FetchModelsAsync(announce: true);
     }
@@ -197,8 +270,8 @@ public partial class SettingsWindow : Window
         try
         {
             var result = await new LlmService().ListModelsAsync(
-                apiKey: ApiKeyBox.Text.Trim(),
-                baseUrl: BaseUrlBox.Text.Trim());
+                apiKey: CurrentApiKey,
+                baseUrl: CurrentBaseUrl);
 
             if (result.IsOk)
             {
@@ -207,8 +280,8 @@ public partial class SettingsWindow : Window
                 if (!string.IsNullOrEmpty(current) && !models.Contains(current, StringComparer.OrdinalIgnoreCase))
                     models.Insert(0, current);
 
-                _cachedBaseUrl = BaseUrlBox.Text.Trim();
-                _cachedApiKey = ApiKeyBox.Text.Trim();
+                _cachedBaseUrl = CurrentBaseUrl;
+                _cachedKeyFingerprint = DpapiKeyProtector.Fingerprint(CurrentApiKey);
                 _cachedModels = result.Models;
 
                 ApplyModels(models, result.Message);
@@ -236,7 +309,7 @@ public partial class SettingsWindow : Window
 
     private async void RefreshModelsButton_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(BaseUrlBox.Text) || string.IsNullOrWhiteSpace(ApiKeyBox.Text))
+        if (string.IsNullOrWhiteSpace(CurrentBaseUrl) || string.IsNullOrWhiteSpace(CurrentApiKey))
         {
             ModelHint.Text = "请先填写 API 基础地址与 API Key。";
             ModelHint.Foreground = (Brush)FindResource("TextHintBrush");
@@ -304,17 +377,6 @@ public partial class SettingsWindow : Window
     private void ScreenshotInputCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         => ApplyVisionVisibility();
 
-    /// <summary>
-    /// 原料留存天数：0 = 不清理；非法输入回退默认 7 天。
-    /// 上限 3650 天（十年），避免手滑输入一个巨大数值后无法察觉"其实等于没清理"。
-    /// </summary>
-    private int ParsedRetentionDays()
-    {
-        if (int.TryParse(RetentionDaysBox.Text?.Trim(), out int days) && days >= 0 && days <= 3650)
-            return days;
-        return 7;
-    }
-
     /// <summary>把两个数字框解析成安全值：非法输入回退默认，不因为手滑挡住整次保存。</summary>
     private (int MaxImages, int MaxEdgePx) ParsedVisionOptions()
     {
@@ -337,8 +399,8 @@ public partial class SettingsWindow : Window
         {
             // 使用界面上当前填写的地址/Key 测试（未保存也能测）
             var result = await new LlmService().CheckHealthAsync(
-                apiKey: ApiKeyBox.Text.Trim(),
-                baseUrl: BaseUrlBox.Text.Trim());
+                apiKey: CurrentApiKey,
+                baseUrl: CurrentBaseUrl);
             TestResultText.Text = result.Message;
             TestResultText.Foreground = (Brush)FindResource(
                 result.IsOk ? "SuccessBrush" : result.IsConfigured ? "DangerBrush" : "TextHintBrush");
@@ -370,6 +432,14 @@ public partial class SettingsWindow : Window
             }
         }
 
+        // 明文 http 的非本机地址：Key 会以明文走网络，直接不允许保存
+        var unsafeReason = ApiEndpointSecurity.Validate(CurrentBaseUrl);
+        if (unsafeReason != null)
+        {
+            MessageBox.Show(unsafeReason, "API 地址不安全", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
         // 路径类输入只接受下拉框里存在的设备，绝不把界面上的任意文本当设备 ID 用
         string micId = "", micName = "";
         if (MicCombo.SelectedIndex > 0 && MicCombo.SelectedIndex < _micIds.Length)
@@ -387,8 +457,8 @@ public partial class SettingsWindow : Window
 
         AppSettings.Instance.Update(s =>
         {
-            s.LlmApiKey = ApiKeyBox.Text.Trim();
-            s.LlmBaseUrl = BaseUrlBox.Text.Trim();
+            s.LlmApiKey = CurrentApiKey;
+            s.LlmBaseUrl = CurrentBaseUrl;
             s.LlmModel = (ModelCombo.Text ?? "").Trim();
             s.LlmTimeoutSeconds = timeout;
             s.RecordingSource = AudioSourceKinds.ToStorage(SelectedSource);
@@ -398,7 +468,6 @@ public partial class SettingsWindow : Window
             s.RecordingOutputDeviceName = outputName;
             s.ClassroomTranscription = ((ClassroomTranscriptionMode)Math.Max(0,
                 ClassroomTranscriptionCombo.SelectedIndex)).ToString();
-            s.ContentRetentionDays = ParsedRetentionDays();
             s.ScreenshotInput = ScreenshotInputModes.ToStorage(SelectedScreenshotInput);
             s.VisionMaxImagesPerNote = ParsedVisionOptions().MaxImages;
             s.VisionMaxEdgePx = ParsedVisionOptions().MaxEdgePx;

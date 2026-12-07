@@ -300,35 +300,35 @@ public static class Program
 
     private static int ScheduleHandoff()
     {
-        // 课表：物理 09:00–09:45，语文 10:00–10:45（相差 1 小时）
+        // 课表（v1.2 起没有科目，只有时间段）：第一条 09:00–09:45，第二条 10:00–10:45（相差 1 小时）
         var physics = new ScheduleEntry
         {
-            Id = Guid.NewGuid(), WeekdayIndex = 0, StartMin = 9 * 60, EndMin = 9 * 60 + 45, Course = "物理",
+            Id = Guid.NewGuid(), WeekdayIndex = 0, StartMin = 9 * 60, EndMin = 9 * 60 + 45,
         };
         var chinese = new ScheduleEntry
         {
-            Id = Guid.NewGuid(), WeekdayIndex = 0, StartMin = 10 * 60, EndMin = 10 * 60 + 45, Course = "语文",
+            Id = Guid.NewGuid(), WeekdayIndex = 0, StartMin = 10 * 60, EndMin = 10 * 60 + 45,
         };
 
         var now = new DateTime(2026, 9, 14, 8, 0, 0);   // 周一 08:00 进程已启动
         var engine = new ScheduleEngine(() => now);
         var entries = new List<ScheduleEntry> { physics, chinese };
 
-        // 09:00 物理到点 → 开始录音（占用中）
+        // 09:00 第一条到点 → 开始录音（占用中）
         now = new DateTime(2026, 9, 14, 9, 0, 0);
         var at9 = engine.Evaluate(entries);
-        Console.WriteLine($"09:00 触发: [{string.Join(", ", at9.Select(o => o.Entry.Course))}]");
-        bool recording = at9.Any(o => o.Entry.Course == "物理");   // MainWindow.IsRecordingActive
+        Console.WriteLine($"09:00 触发: [{string.Join(", ", at9.Select(o => o.Entry.TimeRange))}]");
+        bool recording = at9.Any(o => o.Entry.Id == physics.Id);   // MainWindow.IsRecordingActive
 
         // 09:45 本应自动下课（RecordingPage 的 DispatcherTimer 看门狗）。若 UI 卡死 → 没停。
         // 情景 A：看门狗正常 → 09:45 停止录音
         // 情景 B：UI 卡死/录音未停 → 09:45 之后仍在录音（用户报告的"卡死"正是这种）
         bool stoppedOnTime = false;   // 用户现场：卡死，没停
 
-        // 10:00 语文到点
+        // 10:00 第二条到点
         now = new DateTime(2026, 9, 14, 10, 0, 0);
         var at10 = engine.Evaluate(entries);
-        Console.WriteLine($"10:00 触发: [{string.Join(", ", at10.Select(o => o.Entry.Course))}]（空 = 该节被跳过）");
+        Console.WriteLine($"10:00 触发: [{string.Join(", ", at10.Select(o => o.Entry.TimeRange))}]（空 = 该节被跳过）");
 
         // MainWindow.SchedulerTickAsync 的行为：
         //   循环里逐条 → StartScheduledRecordingAsync → IsRecordingActive 为真 → 跳过并托盘提示
@@ -337,26 +337,25 @@ public static class Program
         {
             if (recording && !stoppedOnTime)
             {
-                Console.WriteLine($"  跳过「{occ.Entry.Course}」：到点自动开始时正在录音（物理那节还没停）");
+                Console.WriteLine($"  跳过「{occ.Entry.Describe()}」：到点自动开始时正在录音（上一节还没停）");
                 continue;
             }
-            started.Add(occ.Entry.Course);
+            started.Add(occ.Entry.TimeRange);
         }
 
         recording = recording && !stoppedOnTime;
-        Console.WriteLine($"此时仍在录音的会话课程 = {(recording ? "物理" : "<无>")}");
+        Console.WriteLine($"此时仍在录音的会话 = {(recording ? "上一节（09:00–09:45）" : "<无>")}");
         Console.WriteLine($"新开始的会话 = [{string.Join(", ", started)}]");
 
-        // 用户在课间手动点了「结束录音」→ 这一整段（含语文课内容）落到"物理"名下
-        bool misfiled = recording && at10.All(o => !started.Contains(o.Entry.Course));
+        // 用户在课间手动点了「结束录音」→ 这一整段（含第二节内容）落到上一节名下
+        bool misfiled = recording && at10.All(o => !started.Contains(o.Entry.TimeRange));
 
         Console.WriteLine();
         if (misfiled)
         {
             Console.WriteLine("===== 复现成功：一节录音跨了两节课 =====");
-            Console.WriteLine("  物理那节没按时自动结束 → 语文课到点被判定『正在录音，跳过』");
-            Console.WriteLine("  → 语文课内容录进『物理』那条记录里 → 课表上『语文』这一节永远没有记录");
-            Console.WriteLine("  → 现场表现：『语文课记录在上节物理课上，且物理课记录丢失』");
+            Console.WriteLine("  上一节没按时自动结束 → 下一节到点被判定『正在录音，跳过』");
+            Console.WriteLine("  → 下一节内容录进上一条记录里 → 课表上这一节永远没有记录");
             return 2;
         }
 
@@ -380,6 +379,7 @@ public static class Program
         public Task UploadAudioPartAsync(string uploadId, int partNumber, byte[] data) => Task.CompletedTask;
         public Task CompleteAudioUploadAsync(Guid sessionId, string uploadId) => Task.CompletedTask;
         public Task<Note?> GetNoteAsync(Guid sessionId) => Task.FromResult<Note?>(null);
+        public Task<bool> HasMaterialAsync(Guid sessionId) => Task.FromResult(false);
         public Task<byte[]?> ExportNotePdfAsync(Guid sessionId) => Task.FromResult<byte[]?>(null);
     }
 }

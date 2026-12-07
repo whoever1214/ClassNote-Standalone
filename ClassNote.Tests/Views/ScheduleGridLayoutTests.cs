@@ -161,26 +161,26 @@ public class ScheduleGridLayoutTests
     public void SampleWeek_HasNoOverlapInAnyDay()
     {
         var entries = new List<ScheduleEntry>();
-        void Add(int day, int s, int e, string course, bool enabled = true)
+        void Add(int day, int s, int e, bool enabled = true)
             => entries.Add(new ScheduleEntry
             {
-                WeekdayIndex = day, StartMin = s, EndMin = e, Course = course, Enabled = enabled,
+                WeekdayIndex = day, StartMin = s, EndMin = e, Enabled = enabled,
             });
-        Add(0, 8 * 60, 8 * 60 + 45, "数学");
-        Add(0, 9 * 60, 9 * 60 + 45, "英语", enabled: false);
-        Add(0, 10 * 60 + 15, 11 * 60, "物理");
-        Add(1, 8 * 60, 9 * 60 + 30, "语文");
-        Add(1, 13 * 60 + 30, 14 * 60 + 15, "化学");
-        Add(2, 8 * 60, 8 * 60 + 45, "数学");
-        Add(2, 9 * 60, 10 * 60, "生物");
-        Add(3, 14 * 60, 15 * 60 + 30, "历史");
-        Add(4, 8 * 60, 9 * 60 + 30, "英语");
-        Add(4, 15 * 60 + 30, 17 * 60, "自习", enabled: false);
-        Add(5, 10 * 60, 10 * 60 + 10, "短课A");
-        Add(5, 10 * 60 + 10, 10 * 60 + 20, "短课B");
-        Add(5, 10 * 60 + 20, 10 * 60 + 30, "短课C");
-        Add(6, 8 * 60, 8 * 60 + 45, "数学");
-        Add(6, 8 * 60 + 55, 9 * 60 + 40, "英语");
+        Add(0, 8 * 60, 8 * 60 + 45);
+        Add(0, 9 * 60, 9 * 60 + 45, enabled: false);
+        Add(0, 10 * 60 + 15, 11 * 60);
+        Add(1, 8 * 60, 9 * 60 + 30);
+        Add(1, 13 * 60 + 30, 14 * 60 + 15);
+        Add(2, 8 * 60, 8 * 60 + 45);
+        Add(2, 9 * 60, 10 * 60);
+        Add(3, 14 * 60, 15 * 60 + 30);
+        Add(4, 8 * 60, 9 * 60 + 30);
+        Add(4, 15 * 60 + 30, 17 * 60, enabled: false);
+        Add(5, 10 * 60, 10 * 60 + 10);
+        Add(5, 10 * 60 + 10, 10 * 60 + 20);
+        Add(5, 10 * 60 + 20, 10 * 60 + 30);
+        Add(6, 8 * 60, 8 * 60 + 45);
+        Add(6, 8 * 60 + 55, 9 * 60 + 40);
 
         for (var day = 0; day < 7; day++)
         {

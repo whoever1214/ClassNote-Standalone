@@ -19,26 +19,27 @@ public class RegenerateTests : IDisposable
 {
     private readonly string _dbPath;
     private readonly LocalRepository _repo;
+    private readonly LocalRepository _previousInstance;
 
     public RegenerateTests()
     {
         _dbPath = Path.Combine(Path.GetTempPath(), "classnote_regen_" + Guid.NewGuid().ToString("N") + ".db");
-        // 管线内部用的是 LocalRepository.Instance（进程级），这里把它指向临时库
-        LocalRepository.RedirectTo(_dbPath);
+        // 管线内部用的是 LocalRepository.Instance（进程级），这里把它指向临时库；
+        // RedirectTo 返回被替换掉的旧实例，收尾时还原它。
+        _previousInstance = LocalRepository.RedirectTo(_dbPath);
         _repo = LocalRepository.Instance;
     }
 
     public void Dispose()
     {
-        // 还原到生产默认库，避免影响其它测试
-        LocalRepository.RedirectTo(LocalRepository.DefaultDbPath());
+        // 还原**原来的实例**（而不是重新指向真实库：那会顺带对用户真实库再跑一遍启动迁移）
+        LocalRepository.Restore(_previousInstance);
         try { File.Delete(_dbPath); } catch { }
     }
 
     private static AppSettingsData OcrSettings() => new()
     {
         ScreenshotInput = nameof(ScreenshotInputMode.Ocr),   // 本测试只关心转写路径，不涉及图片
-        ContentRetentionDays = 0,
     };
 
     private static NoteProcessor BuildProcessor(ILlmService llm, IOcrService? ocr = null, ISttService? stt = null)
@@ -140,5 +141,10 @@ public class RegenerateTests : IDisposable
         Assert.Contains("课堂录音转写", note!.ContentMarkdown);
         Assert.Contains("单调性", note.ContentMarkdown);
         Assert.Contains("笔记生成失败", note.Summary);
+
+        // v1.2：失败时原料保留（转写块还在）并排进自动重试
+        Assert.NotEmpty(_repo.ListStoredTranscripts(id));
+        Assert.Equal("note_failed", _repo.GetSession(id)!.Status);
+        Assert.Equal(1, _repo.GetNoteRetryAttempts(id));
     }
 }

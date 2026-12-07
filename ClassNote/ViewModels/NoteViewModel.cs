@@ -11,8 +11,10 @@ public class NoteViewModel : BaseViewModel
     private string _markdownHtml = "";
     private bool _isLoading;
     private string _errorMessage = "";
-    private bool _isFavorite;
     private string _statusText = "";
+    private bool _canRegenerate = true;
+    private bool _isRegenerating;
+    private string _regenerateHint = "";
 
     /// <summary>
     /// Markdown 管线与 HTML 文档模板都收在 <see cref="NoteHtmlRenderer"/> 里：
@@ -36,20 +38,51 @@ public class NoteViewModel : BaseViewModel
 
     public bool HasStatus => !string.IsNullOrEmpty(_statusText);
 
-    /// <summary>是否已收藏（决定工具栏按钮文案）。</summary>
-    public bool IsFavorite
+    /// <summary>
+    /// 还能不能「重新生成」。v1.2 起笔记成功后原料（录音/截图/转写）立刻被清掉，
+    /// 那时重生成没有素材可用，按钮必须禁用并说明原因，而不是点了弹一个失败的框。
+    /// </summary>
+    public bool CanRegenerate
     {
-        get => _isFavorite;
-        set
+        get => _canRegenerate;
+        private set
         {
-            _isFavorite = value;
+            if (_canRegenerate == value) return;
+            _canRegenerate = value;
             OnPropertyChanged();
-            OnPropertyChanged(nameof(FavoriteButtonText));
+            OnPropertyChanged(nameof(IsRegenerateEnabled));
         }
     }
 
-    /// <summary>收藏按钮文案。</summary>
-    public string FavoriteButtonText => _isFavorite ? "已收藏" : "收藏";
+    /// <summary>
+    /// 正在重新生成（一次 LLM 调用，可能十几分钟）。
+    ///
+    /// 为什么要单独建这个标志、而不是在 code-behind 里直接 <c>RegenerateButton.IsEnabled = false</c>：
+    /// 该按钮的 IsEnabled 绑在 <see cref="IsRegenerateEnabled"/> 上，而**给带 OneWay 绑定的属性赋局部值
+    /// 会把绑定取代掉**——旧实现 <c>finally { RegenerateButton.IsEnabled = true; }</c> 于是让绑定永久失效，
+    /// 之后原料被清理（CanRegenerate 变 false）时按钮依然是亮的，用户能反复点、每点一次白跑一趟。
+    /// </summary>
+    public bool IsRegenerating
+    {
+        get => _isRegenerating;
+        set
+        {
+            if (_isRegenerating == value) return;
+            _isRegenerating = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(IsRegenerateEnabled));
+        }
+    }
+
+    /// <summary>按钮真正的可用性：有原料，且当前没在跑。</summary>
+    public bool IsRegenerateEnabled => _canRegenerate && !_isRegenerating;
+
+    /// <summary>「重新生成」按钮的提示文案（说明能做什么 / 为什么不能点）。</summary>
+    public string RegenerateHint
+    {
+        get => _regenerateHint;
+        private set { _regenerateHint = value; OnPropertyChanged(); }
+    }
 
     public async Task LoadNoteAsync(Guid sessionId)
     {
@@ -58,10 +91,11 @@ public class NoteViewModel : BaseViewModel
         try
         {
             Note = await _api.GetNoteAsync(sessionId);
-            IsFavorite = await _api.IsSessionFavoriteAsync(sessionId);
             MarkdownHtml = "";
             if (Note?.ContentMarkdown != null)
                 MarkdownHtml = NoteHtmlRenderer.RenderDocument(Note.ContentMarkdown);
+
+            await RefreshRegenerateStateAsync(sessionId);
         }
         catch (Exception ex)
         {
@@ -74,24 +108,36 @@ public class NoteViewModel : BaseViewModel
         }
     }
 
-    /// <summary>收藏 / 取消收藏。收藏后这节的音频、转写、截图不再被过期清理回收。</summary>
-    public async Task<bool> ToggleFavoriteAsync(Guid sessionId)
+    /// <summary>按"库里还有没有原料"刷新「重新生成」的可用性与提示。</summary>
+    private async Task RefreshRegenerateStateAsync(Guid sessionId)
     {
-        bool next = !IsFavorite;
-        await _api.SetSessionFavoriteAsync(sessionId, next);
-        IsFavorite = next;
-        return next;
+        try
+        {
+            bool hasMaterial = await _api.HasMaterialAsync(sessionId);
+            CanRegenerate = hasMaterial;
+            RegenerateHint = hasMaterial
+                ? "用已保存的转写与截图重新生成笔记（不会重新录音；缺的转写块会自动补算）"
+                : "这节课的录音、截图与转写已在笔记生成成功后清理，无法重新生成（笔记本身永久保留）";
+        }
+        catch
+        {
+            // 判断失败时不禁用按钮：让用户点一下比"按钮莫名灰掉"更好解释
+            CanRegenerate = true;
+            RegenerateHint = "用已保存的转写与截图重新生成笔记";
+        }
     }
 
     /// <summary>
-    /// 用**已保存的转写 + 截图**重新生成笔记（不重新转写）。完成后自动重新加载正文。
+    /// 用**已保存的转写 + 截图**重新生成笔记（缺的转写块会用留存的音频补算）。
+    /// 完成后自动重新加载正文。
     /// </summary>
     /// <returns>失败原因；成功返回 null。</returns>
     public async Task<string?> RegenerateAsync(Guid sessionId)
     {
         IsLoading = true;
+        IsRegenerating = true;      // 禁用按钮的唯一来源（见 IsRegenerating 的注释）
         ErrorMessage = "";
-        StatusText = "正在用已保存的转写与截图重新生成…";
+        StatusText = "正在用已保存的素材重新生成…";
         try
         {
             var processor = NoteProcessorFactory.CreateDefault();
@@ -112,6 +158,7 @@ public class NoteViewModel : BaseViewModel
         {
             StatusText = "";
             IsLoading = false;
+            IsRegenerating = false;
         }
     }
 
@@ -142,7 +189,7 @@ public class NoteViewModel : BaseViewModel
         }
     }
 
-    /// <summary>删除当前会话（含录音、截图、笔记）。</summary>
+    /// <summary>删除当前会话（含笔记与仍保留的原料）。</summary>
     public async Task DeleteSessionAsync(Guid sessionId)
     {
         await _api.DeleteSessionAsync(sessionId);

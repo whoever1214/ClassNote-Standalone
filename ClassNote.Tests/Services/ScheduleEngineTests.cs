@@ -20,14 +20,13 @@ public class ScheduleEngineTests
         return d.Date;
     }
 
-    private static ScheduleEntry Entry(int startMin, int endMin, string course = "数学",
+    private static ScheduleEntry Entry(int startMin, int endMin,
         int weekdayIndex = 0, bool enabled = true, Guid? id = null) => new()
     {
         Id = id ?? Guid.NewGuid(),
         WeekdayIndex = weekdayIndex,
         StartMin = startMin,
         EndMin = endMin,
-        Course = course,
         Enabled = enabled,
     };
 
@@ -177,26 +176,27 @@ public class ScheduleEngineTests
     {
         // 应用运行中：模拟 10 秒级 tick，各课在自己的到点时刻被触发一次；
         // 停用条目与未来的条目不触发。
+        // 课表不再有科目（v1.2），因此按"时间段"标识每条触发结果。
         var clock = ClockTime(7, 50);
         var engine = new ScheduleEngine(() => clock);
-        var math = Entry(8 * 60, 9 * 60, course: "数学");
-        var english = Entry(9 * 60 + 30, 10 * 60 + 30, course: "英语");
-        var disabled = Entry(8 * 60 + 5, 9 * 60, course: "自习", enabled: false);
+        var math = Entry(8 * 60, 9 * 60);
+        var english = Entry(9 * 60 + 30, 10 * 60 + 30);
+        var disabled = Entry(8 * 60 + 5, 9 * 60, enabled: false);
 
         var fired = new List<string>();
         var entries = new[] { math, english, disabled };
 
-        // 8:00:10 → 数学到点
+        // 8:00:10 → 第一条到点
         clock = ClockTime(8, 0).AddSeconds(10);
-        fired.AddRange(engine.Evaluate(entries).Select(o => o.Entry.Course));
-        // 8:05（仍在数学课中）→ 数学不再重复触发
+        fired.AddRange(engine.Evaluate(entries).Select(o => o.Entry.TimeRange));
+        // 8:05（仍在第一条课中）→ 不再重复触发
         clock = ClockTime(8, 5);
-        fired.AddRange(engine.Evaluate(entries).Select(o => o.Entry.Course));
-        // 9:30:10 → 英语到点
+        fired.AddRange(engine.Evaluate(entries).Select(o => o.Entry.TimeRange));
+        // 9:30:10 → 第二条到点
         clock = ClockTime(9, 30).AddSeconds(10);
-        fired.AddRange(engine.Evaluate(entries).Select(o => o.Entry.Course));
+        fired.AddRange(engine.Evaluate(entries).Select(o => o.Entry.TimeRange));
 
-        Assert.Equal(new[] { "数学", "英语" }, fired);
+        Assert.Equal(new[] { "08:00–09:00", "09:30–10:30" }, fired);
     }
 
     [Fact]

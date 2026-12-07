@@ -180,33 +180,32 @@ public static class Program
             RenderWindowContentRoot(new ScheduleEditorWindow(repo.ListScheduleEntries()),
                 Path.Combine(outDir, "m7-schedule-editor.png"), 860, 640);
 
-            // 7.2 条目编辑对话框（新增模式 + 编辑自定义课程名模式：验证课程名可回显）
-            var addDialog = new ScheduleEntryDialog(null, 0, 8 * 60,
-                repo.ListScheduleEntries(), ClassNote.ViewModels.MainViewModel.DefaultCourses);
-            RenderWindowContentRoot(addDialog, Path.Combine(outDir, "m8-schedule-entry.png"), 440, 500);
-            Console.WriteLine($"[check] add-dialog-course-text='{FindComboBoxSelectedText(addDialog)}' " +
-                              $"(expect non-empty)");
-            Console.WriteLine($"[check] add-dialog-course-isEditable={ReadCourseComboEditable(addDialog)} " +
-                              $"(expect False：课程名只能选择)");
-            Console.WriteLine($"[check] add-dialog-course-displayed='{ReadCourseComboDisplay(addDialog)}' " +
-                              $"(expect non-empty, same as text)");
+            // 7.2 条目编辑对话框（新增模式 + 编辑模式：v1.2 起只有星期与时间段，没有科目；
+            //     时间是**小时 / 分钟两个下拉**，不是手输文本框）
+            var addDialog = new ScheduleEntryDialog(null, 0, 8 * 60, repo.ListScheduleEntries());
+            RenderWindowContentRoot(addDialog, Path.Combine(outDir, "m8-schedule-entry.png"), 460, 300);
+            Console.WriteLine($"[check] add-dialog-weekday='{FindComboBoxSelectedText(addDialog)}' " +
+                              $"(expect 周一)");
+            Console.WriteLine($"[check] add-dialog-time-range={ReadTimeRange(addDialog)} " +
+                              $"(expect 08:00–08:45)");
+            Console.WriteLine($"[check] add-dialog-time-is-dropdown={ReadTimeIsDropdown(addDialog)} " +
+                              $"(expect True：小时/分钟都只能下拉选择)");
+            Console.WriteLine($"[check] add-dialog-has-course-box=" +
+                              $"{addDialog.FindName("CourseBox") != null} (expect False：课表不填科目)");
             Console.WriteLine($"[check] add-dialog-combo-arrows-visible=" +
-                              $"{ComboArrowsVisible(addDialog, "CourseBox", "WeekdayBox")} (expect True)");
+                              $"{ComboArrowsVisible(addDialog, "WeekdayBox")} (expect True)");
 
-            var customCourse = new ClassNote.Models.ScheduleEntry
+            var customSlot = new ClassNote.Models.ScheduleEntry
             {
-                WeekdayIndex = 2, StartMin = 10 * 60, EndMin = 11 * 60,
-                Course = "自习（自定义名）", Enabled = true,
+                WeekdayIndex = 2, StartMin = 10 * 60, EndMin = 11 * 60, Enabled = true,
             };
-            var editDialog = new ScheduleEntryDialog(customCourse, 2, 10 * 60,
-                repo.ListScheduleEntries(), ClassNote.ViewModels.MainViewModel.DefaultCourses);
-            RenderWindowContentRoot(editDialog, Path.Combine(outDir, "m9-schedule-entry-edit.png"), 440, 500);
-            var courseText = FindComboBoxSelectedText(editDialog);
-            Console.WriteLine($"[check] edit-dialog-course='{courseText}' (expect '自习（自定义名）')");
-            Console.WriteLine($"[check] edit-dialog-course-isEditable={ReadCourseComboEditable(editDialog)} " +
-                              $"(expect False：课程名只能选择)");
-            Console.WriteLine($"[check] edit-dialog-course-displayed='{ReadCourseComboDisplay(editDialog)}' " +
-                              $"(expect '自习（自定义名）')");
+            var editDialog = new ScheduleEntryDialog(customSlot, 2, 10 * 60,
+                repo.ListScheduleEntries());
+            RenderWindowContentRoot(editDialog, Path.Combine(outDir, "m9-schedule-entry-edit.png"), 460, 300);
+            Console.WriteLine($"[check] edit-dialog-weekday='{FindComboBoxSelectedText(editDialog)}' " +
+                              $"(expect 周三)");
+            Console.WriteLine($"[check] edit-dialog-time-range={ReadTimeRange(editDialog)} " +
+                              $"(expect 10:00–11:00)");
         }
         finally { repo.ReplaceScheduleEntries(snapshot); }
 
@@ -216,8 +215,8 @@ public static class Program
         Console.WriteLine("RENDER_DONE");
     }
 
-    /// <summary>取对话框「课程名称」下拉框（按 x:Name 定位，避免依赖视觉树的遍历顺序）。</summary>
-    static ComboBox? CourseComboBox(Window window) => window.FindName("CourseBox") as ComboBox;
+    /// <summary>取对话框「星期」下拉框（按 x:Name 定位，避免依赖视觉树的遍历顺序）。</summary>
+    static ComboBox? WeekdayComboBox(Window window) => window.FindName("WeekdayBox") as ComboBox;
 
     // ── 主页结构检查（需求 1~4 的回归点，无头验证）───────────────
 
@@ -535,39 +534,37 @@ public static class Program
         Console.WriteLine($"[check] filter-empty-state='{string.Join(" / ", visible)}' " +
                           $"(expect 仅「当前科目下暂无记录…」)");
     }
-    /// <summary>课程名下拉框当前文本（验证编辑对话框课程名回显）。</summary>
-    static string? FindComboBoxSelectedText(Window window) => CourseComboBox(window)?.Text;
+    /// <summary>下拉框（星期）当前文本，验证编辑对话框的选中项回显。</summary>
+    static string? FindComboBoxSelectedText(Window window) => WeekdayComboBox(window)?.Text;
+
+    /// <summary>某个 x:Name 的下拉框文本。</summary>
+    static string ReadComboText(Window window, string name)
+        => (window.FindName(name) as ComboBox)?.Text ?? "<missing>";
 
     /// <summary>
-    /// 读取课程下拉框"屏幕上真正显示"的文字 + 是否可手输：
-    ///   - 可编辑（IsEditable=True）：显示位是模板里名为 PART_EditableTextBox 的 TextBox；
-    ///     模板缺少该命名部件时 ComboBox.Text 有值但界面渲染为空白（BUG-1 回归点）。
-    ///   - 不可编辑（当前课程框：只能选择）：显示位是 ContentSite（选中项展示位）。
+    /// 对话框里读到的"开始–结束"时间段文案。
+    /// v1.2：小时与分钟是分开的四个下拉（开始时/开始分/结束时/结束分）。
     /// </summary>
-    static string ReadCourseComboDisplay(Window window)
-    {
-        var combo = CourseComboBox(window);
-        if (combo == null)
-            return "<no-CourseBox>";
-        if (combo.IsEditable)
-        {
-            var box = FindDescendant<TextBox>(combo, t => t.Name == "PART_EditableTextBox");
-            if (box == null)
-                return "<no-PART_EditableTextBox>";
-            return box.Visibility == Visibility.Visible ? box.Text : $"<hidden:{box.Text}>";
-        }
-        var site = FindDescendant<ContentPresenter>(combo, cp => cp.Name == "ContentSite");
-        if (site == null)
-            return "<no-ContentSite>";
-        var shown = site.Content?.ToString() ?? "";
-        return site.Visibility == Visibility.Visible ? shown : $"<hidden:{shown}>";
-    }
+    static string ReadTimeRange(Window window)
+        => $"{ReadComboText(window, "StartHourBox")}:{ReadComboText(window, "StartMinuteBox")}" +
+           $"–{ReadComboText(window, "EndHourBox")}:{ReadComboText(window, "EndMinuteBox")}";
 
-    /// <summary>课程下拉框是否允许手输（当前需求：不允许，只能从列表选择）。</summary>
-    static string ReadCourseComboEditable(Window window)
+    /// <summary>
+    /// 时间段的四个下拉是否都"只能选、不能手输"（IsEditable=False）且候选非空。
+    /// 返回 True 表示合格，否则返回第一个不合格控件的说明。
+    /// </summary>
+    static string ReadTimeIsDropdown(Window window)
     {
-        var combo = CourseComboBox(window);
-        return combo == null ? "<no-CourseBox>" : combo.IsEditable.ToString();
+        foreach (var name in new[] { "StartHourBox", "StartMinuteBox", "EndHourBox", "EndMinuteBox" })
+        {
+            if (window.FindName(name) is not ComboBox combo)
+                return $"missing:{name}";
+            if (combo.IsEditable)
+                return $"editable:{name}";
+            if (combo.Items.Count == 0)
+                return $"empty:{name}";
+        }
+        return "True";
     }
 
     /// <summary>
@@ -614,7 +611,7 @@ public static class Program
         if (page.Content is not DependencyObject root)
             return -1;
 
-        var byCanvas = new Dictionary<Canvas, List<(double Top, double Height, string Course)>>();
+        var byCanvas = new Dictionary<Canvas, List<(double Top, double Height, string Slot)>>();
         void Walk(DependencyObject node)
         {
             if (node is Border { Tag: ClassNote.Models.ScheduleEntry entry } border
@@ -622,7 +619,7 @@ public static class Program
             {
                 if (!byCanvas.TryGetValue(parent, out var list))
                     byCanvas[parent] = list = new List<(double, double, string)>();
-                list.Add((Canvas.GetTop(border), border.ActualHeight, entry.Course));
+                list.Add((Canvas.GetTop(border), border.ActualHeight, entry.Describe()));
             }
             for (var i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
                 Walk(VisualTreeHelper.GetChild(node, i));
@@ -640,8 +637,8 @@ public static class Program
                     if (a.Top < b.Top + b.Height && b.Top < a.Top + a.Height)
                     {
                         overlaps++;
-                        Console.WriteLine($"[overlap] '{a.Course}'[{a.Top:F1}+{a.Height:F1}] " +
-                                          $"与 '{b.Course}'[{b.Top:F1}+{b.Height:F1}] 相交");
+                        Console.WriteLine($"[overlap] '{a.Slot}'[{a.Top:F1}+{a.Height:F1}] " +
+                                          $"与 '{b.Slot}'[{b.Top:F1}+{b.Height:F1}] 相交");
                     }
                 }
         }
@@ -788,28 +785,29 @@ public static class Program
     static IReadOnlyList<ClassNote.Models.ScheduleEntry> SampleSchedule()
     {
         var list = new List<ClassNote.Models.ScheduleEntry>();
-        void Add(int day, int s, int e, string course, bool enabled = true)
+        // v1.2：课表只有时间段，没有科目名
+        void Add(int day, int s, int e, bool enabled = true)
             => list.Add(new ClassNote.Models.ScheduleEntry
             {
-                WeekdayIndex = day, StartMin = s, EndMin = e, Course = course, Enabled = enabled,
+                WeekdayIndex = day, StartMin = s, EndMin = e, Enabled = enabled,
             });
-        Add(0, 8 * 60, 8 * 60 + 45, "数学");
-        Add(0, 9 * 60, 9 * 60 + 45, "英语", enabled: false);
-        Add(0, 10 * 60 + 15, 11 * 60, "物理");
-        Add(1, 8 * 60, 9 * 60 + 30, "语文");
-        Add(1, 13 * 60 + 30, 14 * 60 + 15, "化学");
-        Add(2, 8 * 60, 8 * 60 + 45, "数学");
-        Add(2, 9 * 60, 10 * 60, "生物");
-        Add(3, 14 * 60, 15 * 60 + 30, "历史");
-        Add(4, 8 * 60, 9 * 60 + 30, "英语");
-        Add(4, 15 * 60 + 30, 17 * 60, "自习", enabled: false);
+        Add(0, 8 * 60, 8 * 60 + 45);
+        Add(0, 9 * 60, 9 * 60 + 45, enabled: false);
+        Add(0, 10 * 60 + 15, 11 * 60);
+        Add(1, 8 * 60, 9 * 60 + 30);
+        Add(1, 13 * 60 + 30, 14 * 60 + 15);
+        Add(2, 8 * 60, 8 * 60 + 45);
+        Add(2, 9 * 60, 10 * 60);
+        Add(3, 14 * 60, 15 * 60 + 30);
+        Add(4, 8 * 60, 9 * 60 + 30);
+        Add(4, 15 * 60 + 30, 17 * 60, enabled: false);
         // 周六：三节相邻的 10 分钟短课（时间轴上仅 5px/节，最易重叠）
-        Add(5, 10 * 60, 10 * 60 + 10, "短课A");
-        Add(5, 10 * 60 + 10, 10 * 60 + 20, "短课B");
-        Add(5, 10 * 60 + 20, 10 * 60 + 30, "短课C");
+        Add(5, 10 * 60, 10 * 60 + 10);
+        Add(5, 10 * 60 + 10, 10 * 60 + 20);
+        Add(5, 10 * 60 + 20, 10 * 60 + 30);
         // 周日：45 分钟课 + 10 分钟课间（用户报告的"相邻 10 分钟两课重叠"场景）
-        Add(6, 8 * 60, 8 * 60 + 45, "数学");
-        Add(6, 8 * 60 + 55, 9 * 60 + 40, "英语");
+        Add(6, 8 * 60, 8 * 60 + 45);
+        Add(6, 8 * 60 + 55, 9 * 60 + 40);
         return list;
     }
 

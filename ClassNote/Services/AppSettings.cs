@@ -68,13 +68,6 @@ public class AppSettingsData
     /// </summary>
     public string ScreenshotInput { get; set; } = nameof(ScreenshotInputMode.Vision);
 
-    /// <summary>
-    /// 原料留存天数：非收藏会话的**音频 / 截图 / 转写块**超过这个天数就自动清理
-    /// （笔记始终保留）。0 = 永不清理。默认 7 天：一节 40 分钟课的原料约 75 MB + 50 MB 截图，
-    /// 一学期下来能到几十 GB。
-    /// </summary>
-    public int ContentRetentionDays { get; set; } = 7;
-
     /// <summary>单节课最多送几张截图（选图上限，见 <see cref="ScreenshotSelector"/>）。</summary>
     public int VisionMaxImagesPerNote { get; set; } = 30;
 
@@ -120,6 +113,9 @@ public sealed class AppSettings
     private readonly object _lock = new();
     private AppSettingsData _data;
 
+    /// <summary>启动时发现旧格式（无附加熵）密文 → 读入后立刻原地重写成带熵格式。</summary>
+    private bool _rewriteOnStartup;
+
     private AppSettings()
     {
         var dir = Path.Combine(
@@ -127,6 +123,18 @@ public sealed class AppSettings
             "ClassNote");
         _filePath = Path.Combine(dir, "settings.json");
         _data = Load();
+
+        if (_rewriteOnStartup)
+        {
+            try
+            {
+                Save(_data);   // 把旧密文换成带应用熵的新密文，用户无需重新填 Key
+            }
+            catch
+            {
+                // 重写失败不致命：下次保存设置时会自然升级，读取路径两种密文都认
+            }
+        }
     }
 
     /// <summary>当前设置快照。修改属性后需调用 Save() 持久化。</summary>
@@ -168,6 +176,18 @@ public sealed class AppSettings
         OutputDeviceId: string.IsNullOrWhiteSpace(settings.RecordingOutputDeviceId) ? null : settings.RecordingOutputDeviceId,
         MicName: string.IsNullOrWhiteSpace(settings.RecordingMicName) ? null : settings.RecordingMicName);
 
+    /// <summary>
+    /// 落盘的 Key 是否需要重写（启动时自动升级到带附加熵的新格式）。
+    ///
+    /// 判据：**解密成功**（<paramref name="decryptedKey"/> 非空）且落盘值不是当前格式
+    /// （要么是旧 <c>dpapi:</c> 密文，要么是更早的明文）。解密失败（换用户/换机器/文件损坏）
+    /// 时返回 false——那种情况下原值已经没用了，重写只会把用户唯一的一份密文抹成空串。
+    /// public 为了单测（升级路径出错会让用户"Key 突然消失"，必须有回归测试）。
+    /// </summary>
+    public static bool NeedsKeyRewrite(string storedCipher, string decryptedKey)
+        => !string.IsNullOrEmpty(decryptedKey)
+           && (!DpapiKeyProtector.IsProtected(storedCipher) || DpapiKeyProtector.IsLegacyCipher(storedCipher));
+
     private AppSettingsData Load()
     {
         try
@@ -179,8 +199,16 @@ public sealed class AppSettings
                 if (loaded != null)
                 {
                     // 落盘的是 DPAPI 密文，读入时解密为内存明文（旧版明文兼容读取）
-                    loaded.LlmApiKey = DpapiKeyProtector.Unprotect(loaded.LlmApiKey);
+                    var storedKey = loaded.LlmApiKey ?? "";
+                    loaded.LlmApiKey = DpapiKeyProtector.Unprotect(storedKey);
                     MigrateLegacyFields(loaded);
+
+                    // 旧密文（v1.1 及更早：无附加熵，同用户下任何进程都能解密）→ 立即重写为带熵格式；
+                    // 更早的明文落盘同样重写。只解密成功时才重写：换用户/换机器导致解密失败时保持原样，
+                    // 别把用户唯一的一份密文抹掉。
+                    if (NeedsKeyRewrite(storedKey, loaded.LlmApiKey))
+                        _rewriteOnStartup = true;
+
                     return loaded;
                 }
             }
@@ -237,7 +265,6 @@ public sealed class AppSettings
         RecordingOutputDeviceId = src.RecordingOutputDeviceId,
         RecordingOutputDeviceName = src.RecordingOutputDeviceName,
         ClassroomTranscription = src.ClassroomTranscription,
-        ContentRetentionDays = src.ContentRetentionDays,
         ScreenshotInput = src.ScreenshotInput,
         VisionMaxImagesPerNote = src.VisionMaxImagesPerNote,
         VisionMaxEdgePx = src.VisionMaxEdgePx,

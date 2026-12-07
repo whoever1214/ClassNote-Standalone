@@ -5,33 +5,23 @@ namespace ClassNote.Models;
 public class Session : INotifyPropertyChanged
 {
     public Guid Id { get; set; }
+
+    /// <summary>
+    /// 科目。课表不填科目（v1.2），定时录音的会话先落在「待识别」，
+    /// 录音结束后由 LLM 判别并回写成真实学科名（见 <c>SubjectCatalog</c>）。
+    /// </summary>
     public string Course { get; set; } = "";
+
     public string? Title { get; set; }
     public DateTime StartTime { get; set; }
     public DateTime? EndTime { get; set; }
     public int? Duration { get; set; }
-    public string Status { get; set; } = "recording";
-
-    private bool _isFavorite;
 
     /// <summary>
-    /// 是否收藏。收藏的会话其录音、转写、截图**永久保留**，不被过期清理回收
-    /// （见 LocalRepository.PurgeExpiredContent）。
+    /// 处理状态：recording / processing / completed / note_failed / failed。
+    /// <c>note_failed</c> = 笔记没生成好、原料已保留并等待软件自动重试（见 <c>NoteRetryPolicy</c>）。
     /// </summary>
-    public bool IsFavorite
-    {
-        get => _isFavorite;
-        set
-        {
-            if (_isFavorite == value) return;
-            _isFavorite = value;
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsFavorite)));
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(FavoriteMark)));
-        }
-    }
-
-    /// <summary>列表里的收藏角标（未收藏时为空串，配合 Visibility 绑定无需额外转换器）。</summary>
-    public string FavoriteMark => _isFavorite ? "★" : "";
+    public string Status { get; set; } = "recording";
 
     /// <summary>
     /// 开始时间的星期几（如「周一」）。仅用于界面展示，数据库不存该字段，

@@ -12,13 +12,15 @@ public class StatusDisplayConverter : IValueConverter
         {
             return status switch
             {
-                "recording"  => "录音中",
-                "uploaded"   => "处理中",
-                "processing" => "处理中",
-                "ended"      => "已结束",
-                "completed"  => "已完成",
-                "failed"     => "失败",
-                _            => status,
+                "recording"   => "录音中",
+                "uploaded"    => "处理中",
+                "processing"  => "处理中",
+                "ended"       => "已结束",
+                "completed"   => "已完成",
+                // v1.2：笔记没生成好，但原料已保留、软件还会自动重试
+                "note_failed" => "笔记待重试",
+                "failed"      => "失败",
+                _             => status,
             };
         }
         return value ?? "";

@@ -25,9 +25,12 @@ public class MainViewModel : BaseViewModel
     /// <summary>「最近记录」列表绑定的集合：全部记录按 CourseFilter 过滤后的结果，最近在前。</summary>
     public ObservableCollection<Session> FilteredSessions { get; } = new();
 
-    /// <summary>内置课程候选（课程下拉/课表编辑器共用）。</summary>
-    public static string[] DefaultCourses { get; } =
-        { "语文", "数学", "英语", "物理", "化学", "生物", "历史", "政治", "地理" };
+    /// <summary>
+    /// 内置课程候选（「开始记录」弹窗的课程下拉共用）。
+    /// 权威清单在 <see cref="SubjectCatalog.Candidates"/>：课表不填科目（v1.2），
+    /// 但手动录音仍由用户自己选科目，这里保持同一份列表。
+    /// </summary>
+    public static string[] DefaultCourses { get; } = SubjectCatalog.Candidates;
 
     public string[] Courses => DefaultCourses;
 

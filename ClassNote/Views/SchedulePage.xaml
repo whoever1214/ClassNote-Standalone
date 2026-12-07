@@ -41,7 +41,7 @@
                           ToolTip="随 Windows 登录启动并驻留托盘（后台运行课表照常触发）" />
                 <Button x:Name="EditButton" Style="{StaticResource PrimaryButtonStyle}" Height="40"
                         Padding="22,0,20,0" Margin="20,0,0,0" Click="EditButton_Click"
-                        ToolTip="唯一的课表编辑入口：在这里添加 / 修改 / 删除课程">
+                        ToolTip="唯一的课表编辑入口：在这里添加 / 修改 / 删除时间段（不需要填科目）">
                     <StackPanel Orientation="Horizontal">
                         <Border Background="#33FFFFFF" CornerRadius="7" Padding="7,3"
                                 VerticalAlignment="Center">

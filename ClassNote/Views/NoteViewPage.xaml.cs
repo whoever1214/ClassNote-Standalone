@@ -54,8 +54,6 @@ public partial class NoteViewPage : Page
         try
         {
             await _viewModel.LoadNoteAsync(sid);
-            // 收藏图标跟着实际状态走（实心星 / 空心星）
-            FavoriteIcon.Text = _viewModel.IsFavorite ? "\uE735" : "\uE734";
         }
         catch (Exception ex)
         {
@@ -103,38 +101,7 @@ public partial class NoteViewPage : Page
     }
 
     /// <summary>
-    /// 收藏 / 取消收藏。收藏后这节的录音、转写与截图永久保留（过期清理会跳过）。
-    /// </summary>
-    private async void FavoriteButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (_sessionId is not Guid sid)
-            return;
-
-        FavoriteButton.IsEnabled = false;
-        try
-        {
-            bool nowFavorite = await _viewModel.ToggleFavoriteAsync(sid);
-            FavoriteIcon.Text = nowFavorite ? "\uE735" : "\uE734";   // 实心星 / 空心星
-            if (nowFavorite)
-            {
-                MessageBox.Show(
-                    "已收藏。这节课的录音、转写与截图将永久保留，不会被自动清理。",
-                    "已收藏", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show($"操作失败：{ex.Message}", "收藏失败",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-        finally
-        {
-            FavoriteButton.IsEnabled = true;
-        }
-    }
-
-    /// <summary>
-    /// 用已保存的转写 + 截图重新生成笔记（不重新转写、不重新录音）。
+    /// 用已保存的转写 + 截图重新生成笔记（不会重新录音；缺的转写块用留存音频补算）。
     /// 会花掉一次 LLM 调用，所以先问一句。
     /// </summary>
     private async void RegenerateButton_Click(object sender, RoutedEventArgs e)
@@ -142,9 +109,25 @@ public partial class NoteViewPage : Page
         if (_sessionId is not Guid sid)
             return;
 
+        if (!_viewModel.CanRegenerate)
+        {
+            MessageBox.Show(_viewModel.RegenerateHint, "无法重新生成",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // 同一节课只允许一条管线：后台可能正在自动补生成它（NoteRetryService）。
+        // 先问一句，比"点了没反应"或在管线里被静默拒绝好解释。
+        if (NoteProcessor.IsPipelineBusy(sid))
+        {
+            MessageBox.Show("这节课正在后台处理中（可能是软件在自动补生成笔记），请等它结束后再试。",
+                "暂时无法重新生成", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
         var confirm = MessageBox.Show(
-            "用已保存的课堂转写与截图重新生成笔记？\n\n" +
-            "· 不会重新录音，也不会重新转写；\n" +
+            "用已保存的课堂素材重新生成笔记？\n\n" +
+            "· 不会重新录音；缺的转写块会用留存的音频补算；\n" +
             "· 会消耗一次 LLM 调用（按当前模型计费）；\n" +
             "· 原来的笔记会被新生成的笔记覆盖。",
             "重新生成笔记",
@@ -153,7 +136,9 @@ public partial class NoteViewPage : Page
         if (confirm != MessageBoxResult.OK)
             return;
 
-        RegenerateButton.IsEnabled = false;
+        // 不要在这里碰 RegenerateButton.IsEnabled：该属性绑在 IsRegenerateEnabled 上，
+        // 直接赋值会把绑定取代掉（详见 NoteViewModel.IsRegenerating 的注释）。
+        // 可用性由 VM 的 IsRegenerating 驱动，这里只管导出按钮。
         ExportPdfButton.IsEnabled = false;
         try
         {
@@ -170,7 +155,6 @@ public partial class NoteViewPage : Page
         }
         finally
         {
-            RegenerateButton.IsEnabled = true;
             ExportPdfButton.IsEnabled = true;
         }
     }

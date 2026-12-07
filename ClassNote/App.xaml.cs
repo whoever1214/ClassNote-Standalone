@@ -13,6 +13,9 @@ public partial class App : Application
     /// <summary>唤醒首实例主窗口的信号（第二实例启动时置位）。</summary>
     private static EventWaitHandle? _showSignal;
 
+    /// <summary>笔记自动重试服务（进程级，随应用退出而停止）。</summary>
+    private static NoteRetryService? _noteRetry;
+
     private const string InstanceMutexName = "ClassNote.Standalone.SingleInstance";
     private const string ShowSignalName = "ClassNote.Standalone.ShowMainWindow";
 
@@ -53,9 +56,10 @@ public partial class App : Application
         UiWatchdog.SetPhase("启动");
         UiWatchdog.Start();
 
-        // 原料过期清理（音频/截图/转写块，收藏的课除外）：后台跑，不阻塞启动；
-        // 失败只留痕——最坏情况也只是磁盘多占几天。
-        _ = ContentRetention.RunInBackgroundAsync(AppSettings.Instance.Snapshot());
+        // 原料兜底清扫（v1.2 策略：笔记成功后立刻清原料，定期不再按天留存）：
+        // completed 的课不该再留着录音/截图/转写，这里把升级前或"删到一半崩溃"的残留清掉。
+        // 后台跑，不阻塞启动；失败只留痕。
+        _ = NoteRetryService.PurgeLeftoverMaterialInBackgroundAsync();
 
         // 单实例：第二实例唤醒首实例后退出（首实例驻留托盘时用户从托盘/信号唤出）
         _singleInstanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out var createdNew);
@@ -85,6 +89,17 @@ public partial class App : Application
         MainWindow = mainWindow;
         // 系统注销/关机：不得因"关闭到托盘"拦截，允许窗口正常关闭退出
         SessionEnding += (_, _) => mainWindow.AllowWindowClose();
+
+        // 笔记自动重试（v1.2）：生成失败的课保留原料，由后台按退避节奏补生成。
+        // 没配 API Key、正在录音、已有管线在跑时都会自动让路（见 NoteRetryService）。
+        _noteRetry = new NoteRetryService(
+            processorFactory: () => NoteProcessorFactory.CreateDefault(),
+            hasLlmKey: () => AppSettings.Instance.HasLlmKey,
+            recordingActive: () => mainWindow.IsRecordingActive,
+            notice: new Progress<string>(text =>
+                mainWindow.ShowTrayBalloonIfHidden("笔记已自动补生成", text)));
+        _noteRetry.Start();
+
         if (IsAutostartLaunch && AppSettings.Instance.Snapshot().ScheduleEnabled)
         {
             // 开机自启 + 定时记录开启 → 后台静默驻留：不弹主窗口，也不让"到点自动录音"把窗口弹出来
@@ -94,6 +109,13 @@ public partial class App : Application
         {
             mainWindow.Show();
         }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _noteRetry?.Dispose();
+        _noteRetry = null;
+        base.OnExit(e);
     }
 
     /// <summary>第二实例：通知首实例把主窗口带回前台。</summary>

@@ -59,7 +59,7 @@ public class ScheduledRecordingHandoffTests
     {
         var entry = new ClassNote.Models.ScheduleEntry
         {
-            Id = Guid.NewGuid(), WeekdayIndex = 0, StartMin = 10 * 60, EndMin = 10 * 60 + 45, Course = "语文",
+            Id = Guid.NewGuid(), WeekdayIndex = 0, StartMin = 10 * 60, EndMin = 10 * 60 + 45,
         };
         var now = new DateTime(2026, 9, 14, 8, 0, 0);
         var engine = new ScheduleEngine(() => now);

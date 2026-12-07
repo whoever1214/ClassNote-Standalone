@@ -28,11 +28,35 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
     /// 把进程级实例指向另一个库文件（恢复工具/批处理用：拿别的机器上的 classnote.db 直接跑管线）。
     /// **只应在启动时调用一次**：管线里到处是 <c>LocalRepository.Instance</c>，运行中换库会让状态错位。
     /// </summary>
-    internal static void RedirectTo(string dbPath)
+    /// <returns>被替换掉的旧实例（单测据此用 <see cref="Restore"/> 还原，而不是重新指向真实库）。</returns>
+    internal static LocalRepository RedirectTo(string dbPath)
     {
         if (string.IsNullOrWhiteSpace(dbPath)) throw new ArgumentException("库路径不能为空", nameof(dbPath));
+        var previous = Instance;
         Instance = new LocalRepository(dbPath);
+        return previous;
     }
+
+    /// <summary>
+    /// 测试收尾用：把进程级实例**还原成原对象**（<see cref="RedirectTo"/> 的逆操作）。
+    ///
+    /// 为什么不直接 <c>RedirectTo(DefaultDbPath())</c>：那会新建一个实例、再跑一遍
+    /// <see cref="InitDb"/>——包括对用户真实库执行 <c>MigrateFallbackNotesToRetry</c> 与
+    /// <see cref="RecoverStaleSessions"/> 两条 UPDATE。测试绝不该写进用户真实数据。
+    /// </summary>
+    internal static void Restore(LocalRepository repository) => Instance = repository;
+
+    /// <summary>
+    /// 截图根目录（生产环境是 <c>%LOCALAPPDATA%/ClassNote/screenshots</c>，由库文件所在目录推导）。
+    ///
+    /// 为什么是**实例**字段而不是写死的静态路径：截图路径和库文件路径本是同一个数据目录下的两样东西，
+    /// 但旧实现把截图路径写死成 %LOCALAPPDATA%，于是单测即使把库重定向到 %TEMP%，
+    /// `SaveScreenshot` 依然会往用户真实的截图目录里写文件（实测跑一轮测试会在
+    /// `%LOCALAPPDATA%\ClassNote\screenshots` 下留下若干孤儿会话目录）。
+    /// 改成从库路径推导之后：生产路径与原来完全一致，测试库在 %TEMP% 就自动写到 %TEMP%，
+    /// 还可以由测试进一步指定一个唯一目录。
+    /// </summary>
+    internal string ScreenshotRoot { get; set; }
 
     private LocalRepository() : this(DefaultDbPath()) { }
 
@@ -45,6 +69,10 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
         _dbPath = dbPath;
+        // 截图与库同属一个数据目录：生产是 %LOCALAPPDATA%\ClassNote\{classnote.db, screenshots\}，
+        // 测试库在 %TEMP% 时截图也就落在 %TEMP%，不会污染用户真实目录。
+        ScreenshotRoot = Path.Combine(
+            string.IsNullOrEmpty(dir) ? Path.GetTempPath() : dir, "screenshots");
         InitDb();
     }
 
@@ -122,12 +150,72 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         // 都要把整节课的 4K 截图重新解码一遍（实测 30–60ms/张）。
         EnsureScreenshotPhashColumn(db);
 
-        // v1.2：收藏标记。收藏 = "这节的录音/转写/截图永久保留"，过期清理会跳过它。
-        EnsureSessionFavoriteColumn(db);
+        // v1.2：笔记生成失败的会话要能"被软件主动重试"——记录已失败次数与下次重试时间。
+        EnsureSessionNoteRetryColumns(db);
+
+        // v1.2：把旧版本留下的"兜底笔记（笔记生成失败）"接管进重试队列，
+        // 否则升级前失败的课永远不会被自动补上。
+        MigrateFallbackNotesToRetry(db);
 
         // 启动时把长期停留在非终态（recording/processing/ended）的会话标记为失败，
         // 避免进程中途退出后遗留"永久处理中"的会话造成主页无休止轮询。
         RecoverStaleSessions();
+    }
+
+    /// <summary>
+    /// 幂等补上笔记重试用的两列（旧库升级用）：
+    /// <c>note_retry_count</c>（已失败次数）与 <c>note_retry_at</c>（下次重试时间，UTC ISO-8601）。
+    /// 补列失败只影响"自动重试"，不影响笔记与录音。
+    /// </summary>
+    private static void EnsureSessionNoteRetryColumns(SQLiteConnection db)
+    {
+        try
+        {
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var check = new SQLiteCommand("PRAGMA table_info(sessions)", db))
+            using (var reader = check.ExecuteReader())
+            {
+                while (reader.Read())
+                    existing.Add(reader.GetString(1));
+            }
+
+            if (!existing.Contains("note_retry_count"))
+            {
+                using var alter = new SQLiteCommand(
+                    "ALTER TABLE sessions ADD COLUMN note_retry_count INTEGER NOT NULL DEFAULT 0", db);
+                alter.ExecuteNonQuery();
+            }
+            if (!existing.Contains("note_retry_at"))
+            {
+                using var alter = new SQLiteCommand("ALTER TABLE sessions ADD COLUMN note_retry_at TEXT", db);
+                alter.ExecuteNonQuery();
+            }
+        }
+        catch
+        {
+            // 补列失败只是没有自动重试，笔记本身不受影响
+        }
+    }
+
+    /// <summary>
+    /// 把"旧版本生成失败（兜底笔记）却标成 completed"的会话改判为 <c>note_failed</c>，
+    /// 让它们进入自动重试队列。判据是兜底笔记的摘要前缀（旧实现固定写成"笔记生成失败：…"）。
+    /// 幂等：改判过的会话状态不再是 completed，不会重复命中。
+    /// </summary>
+    private static void MigrateFallbackNotesToRetry(SQLiteConnection db)
+    {
+        try
+        {
+            using var cmd = new SQLiteCommand(@"
+                UPDATE sessions SET status = 'note_failed'
+                WHERE status = 'completed'
+                  AND id IN (SELECT session_id FROM notes WHERE summary LIKE '笔记生成失败%')", db);
+            cmd.ExecuteNonQuery();
+        }
+        catch
+        {
+            // 迁移失败不影响新数据；旧数据最多是"不会被自动补生成"
+        }
     }
 
     /// <summary>
@@ -161,40 +249,6 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         catch
         {
             // 补列失败不致命：分轨录音的系统声音路径会丢失，笔记仍按麦克风那一路生成
-        }
-    }
-
-    /// <summary>
-    /// 幂等补上 sessions.is_favorite 列（旧库升级用）。异常吞掉：补列失败时收藏按钮会报错，
-    /// 但录音与笔记本身不受影响。
-    /// </summary>
-    private static void EnsureSessionFavoriteColumn(SQLiteConnection db)
-    {
-        try
-        {
-            bool exists = false;
-            using (var check = new SQLiteCommand("PRAGMA table_info(sessions)", db))
-            using (var reader = check.ExecuteReader())
-            {
-                while (reader.Read())
-                {
-                    if (string.Equals(reader.GetString(1), "is_favorite", StringComparison.OrdinalIgnoreCase))
-                    {
-                        exists = true;
-                        break;
-                    }
-                }
-            }
-            if (exists)
-                return;
-
-            using var alter = new SQLiteCommand(
-                "ALTER TABLE sessions ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", db);
-            alter.ExecuteNonQuery();
-        }
-        catch
-        {
-            // 见上
         }
     }
 
@@ -233,7 +287,12 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
 
     /// <summary>
     /// 将停留超过 <paramref name="staleAfterSeconds"/>（默认 1 小时）仍未到达终态
-    /// （completed/failed）的会话标记为 failed。返回被标记的数量。
+    /// （completed / failed / note_failed）的会话标记为 failed。返回被标记的数量。
+    ///
+    /// ⚠️ <c>note_failed</c> **必须排除**：它表示"笔记没生成好、原料已保留、软件还会自己再试"，
+    /// 是被主动等待的状态，不是崩溃残留。旧实现只排除 completed/failed，于是每次启动都会把
+    /// 所有待重试的课洗成 hard failed——主页徽标从「笔记待重试」变成「失败」，
+    /// 并且紧挨着它的 <see cref="MigrateFallbackNotesToRetry"/> 刚设好的状态会被当场抹掉。
     /// </summary>
     public int RecoverStaleSessions(int staleAfterSeconds = 3600)
     {
@@ -244,7 +303,7 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
             db.Open();
             using var cmd = new SQLiteCommand(
                 "UPDATE sessions SET status = 'failed' " +
-                "WHERE status NOT IN ('completed','failed') AND created_at < @cutoff", db);
+                "WHERE status NOT IN ('completed','failed','note_failed') AND created_at < @cutoff", db);
             cmd.Parameters.AddWithValue("@cutoff", cutoff);
             return cmd.ExecuteNonQuery();
         }
@@ -280,7 +339,7 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         using var db = NewConnection();
         db.Open();
         using var cmd = new SQLiteCommand(
-            "SELECT id, course, title, start_time, end_time, duration, status, is_favorite FROM sessions ORDER BY created_at DESC LIMIT @n", db);
+            "SELECT id, course, title, start_time, end_time, duration, status FROM sessions ORDER BY created_at DESC LIMIT @n", db);
         cmd.Parameters.AddWithValue("@n", limit);
         var list = new List<Models.Session>();
         using var reader = cmd.ExecuteReader();
@@ -295,7 +354,6 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
                 EndTime = reader.IsDBNull(4) ? null : DateTime.Parse(reader.GetString(4)).ToLocalTime(),
                 Duration = reader.IsDBNull(5) ? null : reader.GetInt32(5),
                 Status = reader.GetString(6),
-                IsFavorite = reader.FieldCount > 7 && !reader.IsDBNull(7) && reader.GetInt32(7) != 0,
             });
         }
         return list;
@@ -306,7 +364,7 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         using var db = NewConnection();
         db.Open();
         using var cmd = new SQLiteCommand(
-            "SELECT id, course, title, start_time, end_time, duration, status, audio_path, is_favorite FROM sessions WHERE id = @id", db);
+            "SELECT id, course, title, start_time, end_time, duration, status, audio_path FROM sessions WHERE id = @id", db);
         cmd.Parameters.AddWithValue("@id", id.ToString());
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
@@ -320,8 +378,24 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
             EndTime = reader.IsDBNull(4) ? null : DateTime.Parse(reader.GetString(4)).ToLocalTime(),
             Duration = reader.IsDBNull(5) ? null : reader.GetInt32(5),
             Status = reader.GetString(6),
-            IsFavorite = reader.FieldCount > 8 && !reader.IsDBNull(8) && reader.GetInt32(8) != 0,
         };
+    }
+
+    /// <summary>
+    /// 改写会话的科目。课表不填科目（v1.2），录音结束后由 LLM 判别并调用这里回写，
+    /// 主页列表与后续笔记标题随之变成真实学科名。
+    /// </summary>
+    public void UpdateSessionCourse(Guid id, string course)
+    {
+        lock (_writeLock)
+        {
+            using var db = NewConnection();
+            db.Open();
+            using var cmd = new SQLiteCommand("UPDATE sessions SET course = @c WHERE id = @id", db);
+            cmd.Parameters.AddWithValue("@c", course ?? "");
+            cmd.Parameters.AddWithValue("@id", id.ToString());
+            cmd.ExecuteNonQuery();
+        }
     }
 
     public void UpdateSessionStatus(Guid id, string status)
@@ -416,9 +490,7 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         byte[] imageData, string? url)
     {
         var id = Guid.NewGuid();
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ClassNote", "screenshots", sessionId.ToString());
+        var dir = ScreenshotDirectory(sessionId);
         Directory.CreateDirectory(dir);
         var imagePath = Path.Combine(dir, $"{seqNo:0000}.jpg");
         File.WriteAllBytes(imagePath, imageData);
@@ -636,65 +708,9 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
     }
 
     /// <summary>
-    /// 删除某个会话的音频文件（麦克风 + 系统声音两路），并把库里的路径置空。
-    /// 转写成功后音频就是纯原料：重新生成笔记只需要转写与截图，音频留着只占磁盘
-    /// （一节课 40 分钟约 73 MB）。转写**没**成功的会话绝不能调用它。
-    /// </summary>
-    /// <returns>释放的字节数；文件本来就没了时返回 0。</returns>
-    public long DeleteSessionAudio(Guid id)
-    {
-        var (mic, sys) = GetSessionAudioTracks(id);
-        long freed = 0;
-        foreach (var path in new[] { mic, sys })
-        {
-            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                continue;
-            try
-            {
-                long size = new FileInfo(path).Length;
-                File.Delete(path);
-                freed += size;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[LocalRepository] 删除音频失败 {path}: {ex.Message}");
-            }
-        }
-        SetSessionAudioTracks(id, null, null);
-        return freed;
-    }
-
-    /// <summary>
-    /// 标记/取消收藏。收藏的含义是"这节的录音、转写、截图永久保留"——
-    /// 过期清理会跳过收藏的会话（见 <see cref="PurgeExpiredContent"/>）。
-    /// </summary>
-    public void SetSessionFavorite(Guid id, bool favorite)
-    {
-        lock (_writeLock)
-        {
-            using var db = NewConnection();
-            db.Open();
-            using var cmd = new SQLiteCommand("UPDATE sessions SET is_favorite = @f WHERE id = @id", db);
-            cmd.Parameters.AddWithValue("@f", favorite ? 1 : 0);
-            cmd.Parameters.AddWithValue("@id", id.ToString());
-            cmd.ExecuteNonQuery();
-        }
-    }
-
-    public bool IsSessionFavorite(Guid id)
-    {
-        using var db = NewConnection();
-        db.Open();
-        using var cmd = new SQLiteCommand("SELECT is_favorite FROM sessions WHERE id = @id", db);
-        cmd.Parameters.AddWithValue("@id", id.ToString());
-        var value = cmd.ExecuteScalar();
-        return value != null && value != DBNull.Value && Convert.ToInt32(value) != 0;
-    }
-
-    /// <summary>
     /// 读取库里**已经算好的**转写（按音轨拼接），供"重新生成笔记"使用：
     /// 转写一次要几分钟到十几分钟，重新生成时绝不能再跑一遍。
-    /// 返回空列表表示这节课没有转写数据（可能还没转写、或已被过期清理）。
+    /// 返回空列表表示这节课没有转写数据（可能还没转写、或已按 v1.2 策略清理）。
     /// </summary>
     public List<(RecordingAudioSource Source, string Text)> ListStoredTranscripts(Guid sessionId)
     {
@@ -727,126 +743,167 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         return result;
     }
 
-    /// <summary>过期清理结果（给托盘日志/设置页展示，也给单测断言）。</summary>
-    /// <param name="SessionsScanned">扫描到的会话总数。</param>
-    /// <param name="SessionsPurged">真正被清理的会话数。</param>
-    /// <param name="FilesDeleted">删除的文件个数（音频 + 截图）。</param>
+    /// <summary>一次原料清理干了什么（给进度文案与单测断言用）。</summary>
+    /// <param name="FilesDeleted">删掉的文件个数（录音 + 截图）。</param>
     /// <param name="BytesFreed">释放的磁盘字节数。</param>
-    /// <param name="SkippedNoTranscript">
-    /// 因"没有任何转写块"而被跳过的会话数：这类课**不能**清理——
-    /// 音频是唯一还能补救的素材（正是"STT 失败但音频还在"的现场）。
-    /// </param>
-    public sealed record PurgeResult(
-        int SessionsScanned, int SessionsPurged, int FilesDeleted, long BytesFreed,
-        int SkippedNoTranscript = 0);
+    /// <param name="ScreenshotsDeleted">是否删掉了截图目录。</param>
+    public sealed record MaterialPurgeResult(int FilesDeleted, long BytesFreed, bool ScreenshotsDeleted);
 
     /// <summary>
-    /// 过期清理：把过期、**未收藏**会话的音频 / 截图（文件+行） / 转写块删掉，
-    /// 只保留笔记与会话记录（用户在主页仍能看到并导出这节课的笔记）。
+    /// **删掉一节课的全部原料**：录音文件（含 %TEMP% 里的原始录音）、截图文件与截图行、转写块。
+    /// 笔记与会话记录保留——用户在主页仍能看到、导出这节课的笔记。
     ///
-    /// 为什么保留笔记：笔记是产物，几十 KB；音频与截图是原料，几 GB。
-    /// 清理的目的只是别让原料把磁盘吃满，不是删用户的课。
+    /// 这是 v1.2 的核心策略：笔记生成成功后原料立即清理（不再按天数留存），
+    /// 一节 40 分钟的原料约 73 MB 音频 + 50 MB 截图，一学期下来是几十 GB，
+    /// 而笔记生成成功后它们再无用处。**生成失败的会话绝不能调用它**（见 NoteRetryPolicy）。
     /// </summary>
-    /// <param name="retentionDays">保留天数；≤0 表示永不清理。</param>
-    /// <param name="utcNow">注入当前时间（测试用）。</param>
-    public PurgeResult PurgeExpiredContent(int retentionDays, DateTime? utcNow = null)
+    public MaterialPurgeResult PurgeSessionMaterial(Guid id)
     {
-        if (retentionDays <= 0)
-            return new PurgeResult(0, 0, 0, 0);
+        int files = 0;
+        long bytes = 0;
 
-        var cutoff = (utcNow ?? DateTime.UtcNow).AddDays(-retentionDays);
+        // 1. 录音：数据目录里的归档副本（两路）
+        var (mic, sys) = GetSessionAudioTracks(id);
+        foreach (var path in new[] { mic, sys })
+            files += TryDeleteFile(path, ref bytes);
 
-        var candidates = new List<(Guid Id, DateTime Start, bool Favorite)>();
+        // 1b. 录音原件：录音先写 %TEMP%，落盘是复制而非移动，于是原件一直留在临时目录
+        //     （旧版明确写着"程序不会删"）。用户要求"完全删去录音"，这里一并清掉。
+        foreach (var temp in TempRecordingPaths(id))
+            files += TryDeleteFile(temp, ref bytes);
+
+        SetSessionAudioTracks(id, null, null);
+
+        // 2. 截图：文件（按会话目录存放）
+        bool shotsDeleted = false;
+        var shotsDir = ScreenshotDirectory(id);
+        try
+        {
+            if (Directory.Exists(shotsDir))
+            {
+                foreach (var file in Directory.EnumerateFiles(shotsDir, "*", SearchOption.AllDirectories))
+                {
+                    try { bytes += new FileInfo(file).Length; } catch { /* 统计失败不影响删除 */ }
+                    files++;
+                }
+                Directory.Delete(shotsDir, recursive: true);
+                shotsDeleted = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[LocalRepository] 删除截图目录失败: {ex.Message}");
+        }
+
+        // 3. 库里的截图行与转写块
+        lock (_writeLock)
+        {
+            using var db = NewConnection();
+            db.Open();
+            using (var cmd = new SQLiteCommand("DELETE FROM screenshots WHERE session_id = @s", db))
+            { cmd.Parameters.AddWithValue("@s", id.ToString()); cmd.ExecuteNonQuery(); }
+            using (var cmd = new SQLiteCommand("DELETE FROM transcript_chunks WHERE session_id = @s", db))
+            { cmd.Parameters.AddWithValue("@s", id.ToString()); cmd.ExecuteNonQuery(); }
+        }
+
+        return new MaterialPurgeResult(files, bytes, shotsDeleted);
+    }
+
+    /// <summary>
+    /// 这节课是否还留着任何还能用的原料（归档录音 / %TEMP% 原始录音 / 截图 / 转写块）。
+    /// 用来决定"笔记页还能不能重新生成"、"这节还值不值得自动重试"。
+    /// </summary>
+    public bool HasSessionMaterial(Guid id)
+    {
+        if (HasTranscriptChunks(id))
+            return true;
+
+        var (mic, sys) = GetSessionAudioTracks(id);
+        foreach (var path in new[] { mic, sys })
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                return true;
+
+        foreach (var temp in TempRecordingPaths(id))
+            if (File.Exists(temp))
+                return true;
+
+        try
+        {
+            return Directory.Exists(ScreenshotDirectory(id));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 重建这节课的录音文件清单，供"课后补转写 / 自动重试"使用：
+    /// 优先用数据目录里的归档副本；归档丢了但 %TEMP% 原始录音还在时用原件。
+    /// 两者都没有则返回 <c>null</c>（调用方改为只用库里的转写）。
+    /// </summary>
+    public RecordingAudio? LoadRecordingAudio(Guid id)
+    {
+        var (mic, sys) = GetSessionAudioTracks(id);
+        var temp = TempRecordingPaths(id).ToArray();   // [0]=单路 [1]=麦克风 [2]=系统声音
+        var files = new List<RecordingAudioFile>();
+
+        // 麦克风那一路：优先归档副本；归档丢了但 %TEMP% 原件还在时用原件
+        // （单路录音的原件名没有 _mic 后缀，所以两个候选都要试，否则"单路录音重试"会找不到音频）
+        var micPath = FirstExisting(mic, temp.Length > 1 ? temp[1] : null, temp[0]);
+        if (micPath != null)
+            files.Add(new RecordingAudioFile(RecordingAudioSource.Microphone, micPath));
+
+        var sysPath = FirstExisting(sys, temp.Length > 2 ? temp[2] : null);
+        if (sysPath != null)
+            files.Add(new RecordingAudioFile(RecordingAudioSource.System, sysPath));
+
+        return files.Count == 0 ? null : new RecordingAudio(files);
+    }
+
+    /// <summary>
+    /// 启动兜底清理：<c>completed</c> 的会话按 v1.2 策略不该再残留原料。
+    /// 典型残留来源：升级前留下的旧数据、清理到一半断电/崩溃。
+    /// 返回被清理的会话数。**只碰仍处于 completed 的会话**，失败待重试的会话一律不动。
+    ///
+    /// ⚠️ 上面那份 id 列表是**快照**：清理过程中用户可能对某节已完成的课点了「重新生成」，
+    /// 它会立刻变成 processing 并开始读自己的音频/转写。所以动刀前必须复查状态，
+    /// 否则会把一条正在跑的管线脚下的素材抽掉。
+    /// </summary>
+    public int PurgeLeftoverMaterialOfCompletedSessions()
+    {
+        var ids = new List<Guid>();
         using (var db = NewConnection())
         {
             db.Open();
-            using var cmd = new SQLiteCommand("SELECT id, start_time, is_favorite FROM sessions", db);
+            using var cmd = new SQLiteCommand("SELECT id FROM sessions WHERE status = 'completed'", db);
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                if (!Guid.TryParse(reader.GetString(0), out var id))
-                    continue;
-                // 逐条在 C# 里解析时间，而不是把 cutoff 拼成字符串抛给 SQL：
-                // start_time 存的是带偏移的 ISO-8601，字符串比较在跨时区/夏令时会错。
-                if (!DateTime.TryParse(reader.GetString(1), null,
-                        System.Globalization.DateTimeStyles.RoundtripKind, out var start))
-                    continue;
-                bool favorite = !reader.IsDBNull(2) && reader.GetInt32(2) != 0;
-                candidates.Add((id, start, favorite));
+                if (Guid.TryParse(reader.GetString(0), out var id))
+                    ids.Add(id);
             }
         }
 
-        int purged = 0, files = 0;
-        long bytes = 0;
-
-        int skippedNoTranscript = 0;
-        foreach (var (id, start, favorite) in candidates)
+        int purged = 0;
+        foreach (var id in ids)
         {
-            if (favorite || start.ToUniversalTime() >= cutoff)
-                continue;
-
-            // 护栏：这节课一块转写都没有 → 音频是唯一能补救的素材（典型的"STT 失败但录音还在"），
-            // 绝不能按时限删掉。等它转写成功后再按 7 天处理。
-            if (!HasTranscriptChunks(id))
-            {
-                skippedNoTranscript++;
-                continue;
-            }
-
-            var (mic, sys) = GetSessionAudioTracks(id);
-            foreach (var path in new[] { mic, sys })
-            {
-                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                    continue;
-                try
-                {
-                    long size = new FileInfo(path).Length;
-                    File.Delete(path);
-                    files++;
-                    bytes += size;
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"[LocalRepository] 删除音频失败 {path}: {ex.Message}");
-                }
-            }
-            SetSessionAudioTracks(id, null, null);
-
-            // 截图：文件 + 行
             try
             {
-                var shotsDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ClassNote", "screenshots", id.ToString());
-                if (Directory.Exists(shotsDir))
-                {
-                    foreach (var file in Directory.EnumerateFiles(shotsDir, "*", SearchOption.AllDirectories))
-                    {
-                        try { bytes += new FileInfo(file).Length; } catch { }
-                        files++;
-                    }
-                    Directory.Delete(shotsDir, recursive: true);
-                }
+                // 复查：状态已不是 completed（有人刚把它拿回处理中，或它已被删除）→ 跳过
+                if (GetSession(id)?.Status != "completed")
+                    continue;
+                if (!HasSessionMaterial(id))
+                    continue;
+                PurgeSessionMaterial(id);
+                purged++;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[LocalRepository] 删除截图目录失败: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"[LocalRepository] 清理残留原料失败 {id}: {ex.Message}");
             }
-
-            lock (_writeLock)
-            {
-                using var db = NewConnection();
-                db.Open();
-                using (var cmd = new SQLiteCommand("DELETE FROM screenshots WHERE session_id = @s", db))
-                { cmd.Parameters.AddWithValue("@s", id.ToString()); cmd.ExecuteNonQuery(); }
-                using (var cmd = new SQLiteCommand("DELETE FROM transcript_chunks WHERE session_id = @s", db))
-                { cmd.Parameters.AddWithValue("@s", id.ToString()); cmd.ExecuteNonQuery(); }
-            }
-
-            purged++;
         }
-
-        return new PurgeResult(candidates.Count, purged, files, bytes, skippedNoTranscript);
+        return purged;
     }
 
     /// <summary>该会话是否已经有转写块（= 语音识别成功过）。</summary>
@@ -860,56 +917,189 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         return cmd.ExecuteScalar() != null;
     }
 
+    // ── 笔记自动重试（v1.2：生成失败的课保留原料并主动重新生成）──────────
+
+    /// <summary>一节待重试的课。</summary>
+    /// <param name="Id">会话 Id。</param>
+    /// <param name="Course">当前科目（可能仍是「待识别」）。</param>
+    /// <param name="Title">标题（可为空）。</param>
+    /// <param name="Attempts">已失败的次数。</param>
+    public sealed record NoteRetryCandidate(Guid Id, string Course, string? Title, int Attempts);
+
+    /// <summary>登记"这次又失败了、什么时候再试"。</summary>
+    public void ScheduleNoteRetry(Guid id, int attempts, DateTime? nextAttemptUtc)
+    {
+        lock (_writeLock)
+        {
+            using var db = NewConnection();
+            db.Open();
+            using var cmd = new SQLiteCommand(
+                "UPDATE sessions SET note_retry_count = @n, note_retry_at = @at WHERE id = @id", db);
+            cmd.Parameters.AddWithValue("@n", Math.Max(0, attempts));
+            cmd.Parameters.AddWithValue("@at",
+                nextAttemptUtc.HasValue ? nextAttemptUtc.Value.ToUniversalTime().ToString("O") : DBNull.Value);
+            cmd.Parameters.AddWithValue("@id", id.ToString());
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>清掉重试登记（笔记成功或用户手动重新生成成功后调用）。</summary>
+    public void ClearNoteRetry(Guid id) => ScheduleNoteRetry(id, 0, null);
+
+    /// <summary>这节课已经失败过几次（自动重试计数）。读不到时按 0 处理。</summary>
+    public int GetNoteRetryAttempts(Guid id)
+    {
+        try
+        {
+            using var db = NewConnection();
+            db.Open();
+            using var cmd = new SQLiteCommand(
+                "SELECT COALESCE(note_retry_count, 0) FROM sessions WHERE id = @id", db);
+            cmd.Parameters.AddWithValue("@id", id.ToString());
+            var value = cmd.ExecuteScalar();
+            return value == null || value == DBNull.Value ? 0 : Convert.ToInt32(value);
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     /// <summary>
-    /// 删除一个会话及其全部关联数据：截图行与图片文件、笔记行、音频文件、会话行。
+    /// 放弃自动重试（重试次数用尽，或这节课已经没有任何原料可重试）。
+    /// 状态保持原样，原料保留，用户可以手动重新生成。
+    /// </summary>
+    public void AbandonNoteRetry(Guid id, int attempts)
+        => ScheduleNoteRetry(id, Math.Max(attempts, NoteRetryPolicy.MaxAttempts), null);
+
+    /// <summary>
+    /// 到期待重试的会话（<paramref name="utcNow"/> 之后到期的挑出来）：
+    /// 状态为 <c>note_failed</c>（笔记没生成好）或 <c>failed</c>（管线异常/中断），
+    /// 且已失败次数未达上限。按"最早到期优先"返回，调用方逐个处理。
+    /// </summary>
+    public IReadOnlyList<NoteRetryCandidate> ListDueNoteRetries(DateTime utcNow, int maxAttempts)
+    {
+        var due = new List<(NoteRetryCandidate Candidate, DateTime Sort)>();
+
+        using var db = NewConnection();
+        db.Open();
+        using var cmd = new SQLiteCommand(@"
+            SELECT id, course, title, note_retry_count, note_retry_at FROM sessions
+            WHERE status IN ('note_failed', 'failed') AND COALESCE(note_retry_count, 0) < @max", db);
+        cmd.Parameters.AddWithValue("@max", Math.Max(1, maxAttempts));
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (!Guid.TryParse(reader.GetString(0), out var id))
+                continue;
+            string course = reader.IsDBNull(1) ? "" : reader.GetString(1);
+            string? title = reader.IsDBNull(2) ? null : reader.GetString(2);
+            int attempts = reader.IsDBNull(3) ? 0 : reader.GetInt32(3);
+
+            // 没有 next_retry_at（旧数据/刚失败）→ 立即轮到；有则比较时间
+            var sort = DateTime.MinValue;
+            if (!reader.IsDBNull(4) &&
+                DateTime.TryParse(reader.GetString(4), null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var at))
+            {
+                if (at.ToUniversalTime() > utcNow.ToUniversalTime())
+                    continue;   // 还没到重试时间
+                sort = at.ToUniversalTime();
+            }
+
+            due.Add((new NoteRetryCandidate(id, course, title, attempts), sort));
+        }
+
+        return due.OrderBy(x => x.Sort).Select(x => x.Candidate).ToList();
+    }
+
+    /// <summary>还有多少节课在等自动重试（主页提示用）。</summary>
+    public int CountSessionsAwaitingNoteRetry()
+    {
+        using var db = NewConnection();
+        db.Open();
+        using var cmd = new SQLiteCommand(
+            "SELECT COUNT(*) FROM sessions WHERE status IN ('note_failed', 'failed') " +
+            "AND COALESCE(note_retry_count, 0) < @max", db);
+        cmd.Parameters.AddWithValue("@max", NoteRetryPolicy.MaxAttempts);
+        var value = cmd.ExecuteScalar();
+        return value == null || value == DBNull.Value ? 0 : Convert.ToInt32(value);
+    }
+
+    /// <summary>
+    /// 截图目录（截图文件按会话分目录存放：<see cref="ScreenshotRoot"/>/{id}）。
+    /// 走实例上的 <see cref="ScreenshotRoot"/>，单测才不会往用户真实截图目录里写文件。
+    /// </summary>
+    private string ScreenshotDirectory(Guid id) => Path.Combine(ScreenshotRoot, id.ToString());
+
+    /// <summary>
+    /// 录音原件在 %TEMP% 的路径（顺序固定：单路 / 麦克风 / 系统声音）。
+    /// 与 RecordingViewModel.StartRecordingAsync 的命名保持一致。
+    /// </summary>
+    private static IEnumerable<string> TempRecordingPaths(Guid id)
+    {
+        var dir = Path.GetTempPath();
+        yield return Path.Combine(dir, $"classnote_{id}.wav");
+        yield return Path.Combine(dir, $"classnote_{id}_mic.wav");
+        yield return Path.Combine(dir, $"classnote_{id}_system.wav");
+    }
+
+    private static string? FirstExisting(params string?[] paths)
+    {
+        foreach (var path in paths)
+        {
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                return path;
+        }
+        return null;
+    }
+
+    /// <summary>删文件并累计释放字节数；返回是否真的删掉了一个文件（失败只留痕）。</summary>
+    private static int TryDeleteFile(string? path, ref long bytes)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return 0;
+        try
+        {
+            if (!File.Exists(path))
+                return 0;
+            long size = new FileInfo(path).Length;
+            File.Delete(path);
+            bytes += size;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[LocalRepository] 删除文件失败 {path}: {ex.Message}");
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// 删除一个会话及其全部关联数据：录音（含 %TEMP% 原件）、截图文件与行、转写块、笔记行、会话行。
     /// 幂等：会话不存在时静默返回。
     /// </summary>
     public void DeleteSession(Guid id)
     {
         var sid = id.ToString();
 
-        // 1. 音频文件
-        string? audioPath = null;
-        {
-            using var db = NewConnection();
-            db.Open();
-            using var cmd = new SQLiteCommand("SELECT audio_path FROM sessions WHERE id = @s", db);
-            cmd.Parameters.AddWithValue("@s", sid);
-            audioPath = cmd.ExecuteScalar() as string;
-        }
-
-        // 2. 截图图片文件（目录形式 %LOCALAPPDATA%/ClassNote/screenshots/{id}）
+        // 1+2. 原料（录音 / 截图 / 转写）：与"笔记成功后清理"走同一条路径，避免两处口径不一致
         try
         {
-            var shotsDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ClassNote", "screenshots", sid);
-            if (Directory.Exists(shotsDir))
-                Directory.Delete(shotsDir, recursive: true);
+            PurgeSessionMaterial(id);
         }
-        catch { /* 删除失败不阻断库记录删除 */ }
-
-        // 3. 音频文件（两路都要删：旧实现只删了 audio_path，system 轨永远残留）
-        if (!string.IsNullOrWhiteSpace(audioPath))
+        catch (Exception ex)
         {
-            try { if (File.Exists(audioPath)) File.Delete(audioPath); } catch { }
-        }
-        var (_, systemAudioPath) = GetSessionAudioTracks(id);
-        if (!string.IsNullOrWhiteSpace(systemAudioPath))
-        {
-            try { if (File.Exists(systemAudioPath)) File.Delete(systemAudioPath); } catch { }
+            System.Diagnostics.Debug.WriteLine($"[LocalRepository] 删除会话原料失败 {sid}: {ex.Message}");
         }
 
-        // 4. 库记录（截图/笔记/会话）
+        // 3. 库记录（笔记 / 会话）
         lock (_writeLock)
         {
             using var db = NewConnection();
             db.Open();
-            using (var cmd = new SQLiteCommand("DELETE FROM screenshots WHERE session_id = @s", db))
-            { cmd.Parameters.AddWithValue("@s", sid); cmd.ExecuteNonQuery(); }
             using (var cmd = new SQLiteCommand("DELETE FROM notes WHERE session_id = @s", db))
-            { cmd.Parameters.AddWithValue("@s", sid); cmd.ExecuteNonQuery(); }
-            using (var cmd = new SQLiteCommand("DELETE FROM transcript_chunks WHERE session_id = @s", db))
             { cmd.Parameters.AddWithValue("@s", sid); cmd.ExecuteNonQuery(); }
             using (var cmd = new SQLiteCommand("DELETE FROM sessions WHERE id = @s", db))
             { cmd.Parameters.AddWithValue("@s", sid); cmd.ExecuteNonQuery(); }
@@ -917,6 +1107,10 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
     }
 
     // ── 课表（定时记录）──────────────────────────────────────
+    //
+    // v1.2 起课表只有"星期 + 时间段"：用户不再填科目，科目由 LLM 在录音结束后判别
+    // （见 SubjectCatalog）。表里的 course / title 两列**保留但不再使用**
+    // （老库不必迁移），写入时固定为空——读取时也不映射到模型上。
 
     /// <summary>读取全部每周课表条目（未按时间排序）。</summary>
     public List<Models.ScheduleEntry> ListScheduleEntries()
@@ -924,7 +1118,7 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
         using var db = NewConnection();
         db.Open();
         using var cmd = new SQLiteCommand(
-            "SELECT id, weekday_index, start_min, end_min, course, title, enabled FROM schedule_entries", db);
+            "SELECT id, weekday_index, start_min, end_min, enabled FROM schedule_entries", db);
         var list = new List<Models.ScheduleEntry>();
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -935,9 +1129,7 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
                 WeekdayIndex = reader.GetInt32(1),
                 StartMin = reader.GetInt32(2),
                 EndMin = reader.GetInt32(3),
-                Course = reader.GetString(4),
-                Title = reader.IsDBNull(5) ? null : reader.GetString(5),
-                Enabled = reader.GetInt32(6) != 0,
+                Enabled = reader.GetInt32(4) != 0,
             });
         }
         return list;
@@ -946,6 +1138,7 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
     /// <summary>
     /// 全量覆盖保存课表（事务内先删后插）。UI 编辑器每次"保存"整体提交，
     /// 条目少、频率低，全量替换比逐条 diff 更简单可靠，且保证与内存一致。
+    /// course 列固定写空串（列是 NOT NULL），title 写 NULL。
     /// </summary>
     public void ReplaceScheduleEntries(IEnumerable<Models.ScheduleEntry> entries)
     {
@@ -959,13 +1152,11 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
 
             using var cmd = new SQLiteCommand(@"
                 INSERT INTO schedule_entries (id, weekday_index, start_min, end_min, course, title, enabled, created_at)
-                VALUES (@id, @wd, @s, @e, @c, @t, @en, @ca)", db);
+                VALUES (@id, @wd, @s, @e, '', NULL, @en, @ca)", db);
             var idP = cmd.Parameters.Add("@id", System.Data.DbType.String);
             var wdP = cmd.Parameters.Add("@wd", System.Data.DbType.Int32);
             var sP = cmd.Parameters.Add("@s", System.Data.DbType.Int32);
             var eP = cmd.Parameters.Add("@e", System.Data.DbType.Int32);
-            var cP = cmd.Parameters.Add("@c", System.Data.DbType.String);
-            var tP = cmd.Parameters.Add("@t", System.Data.DbType.String);
             var enP = cmd.Parameters.Add("@en", System.Data.DbType.Int32);
             var caP = cmd.Parameters.Add("@ca", System.Data.DbType.String);
             foreach (var entry in entries)
@@ -974,8 +1165,6 @@ public sealed class LocalRepository : IDisposable, ITranscriptChunkStore
                 wdP.Value = entry.WeekdayIndex;
                 sP.Value = entry.StartMin;
                 eP.Value = entry.EndMin;
-                cP.Value = entry.Course;
-                tP.Value = (object?)entry.Title ?? DBNull.Value;
                 enP.Value = entry.Enabled ? 1 : 0;
                 caP.Value = Now();
                 cmd.ExecuteNonQuery();

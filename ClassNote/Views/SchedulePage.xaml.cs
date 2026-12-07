@@ -11,9 +11,11 @@ namespace ClassNote.Views;
 /// <summary>
 /// 定时记录 · 每周课表（主窗口 Frame 内的独立页面）。
 /// 职责收敛为两块：
-///   - 展示：00:00–24:00 全天的周一至周日课表网格（只读，点击不触发编辑）；
+///   - 展示：05:00–22:00 的周一至周日课表网格，**完全只读**（不接收点击、不弹对话框，
+///     鼠标指针保持普通箭头——旧实现在课块上显示"手型"并能点开编辑，与页面说明
+///     「「课程安排」为唯一编辑入口」自相矛盾，用户看不懂这里到底能不能点）；
 ///   - 配置：总开关（定时记录）与开机自启，改动即时生效；
-/// 所有课程增删改统一收敛到「课程安排」按钮 → ScheduleEditorWindow（唯一的编辑入口）。
+/// 所有时间段增删改统一收敛到「课程安排」按钮 → ScheduleEditorWindow（唯一的编辑入口）。
 /// </summary>
 public partial class SchedulePage : Page
 {
@@ -226,7 +228,7 @@ public partial class SchedulePage : Page
             if (!bar.IsVisible)
                 continue;   // 与时间轴无交集（定时触发照常）或数据退化
 
-            var color = CourseColor(entry.Course);
+            var color = EntryColor(entry);
             var block = new Border
             {
                 Tag = entry,
@@ -238,16 +240,18 @@ public partial class SchedulePage : Page
                 BorderThickness = new Thickness(1),
                 BorderBrush = new SolidColorBrush(Color.FromArgb(70, 0x1F, 0x23, 0x29)),
                 Opacity = entry.Enabled ? 1.0 : 0.42,
-                Cursor = Cursors.Hand,
-                ToolTip = $"{entry.Course}（{entry.WeekdayName}）" +
-                          $"\n{ScheduleEntry.FormatClock(entry.StartMin)} – {ScheduleEntry.FormatClock(entry.EndMin)}" +
-                          (string.IsNullOrEmpty(entry.Title) ? "" : $"\n{entry.Title}") +
-                          "\n（点击课程块编辑此条目）",
+                // 只读展示：不用"手型"指针（旧实现下手型 = 点开编辑，和页面上「课程安排」为唯一
+                // 编辑入口的说明打架，用户看不懂究竟能不能点）。信息仍由 ToolTip 给出。
+                Cursor = Cursors.Arrow,
+                ToolTip = $"{entry.WeekdayName} {entry.TimeRange}" +
+                          $"\n时长 {entry.EndMin - entry.StartMin} 分钟" +
+                          (entry.Enabled ? "" : "\n（已停用，不会自动录音）") +
+                          "\n（如需修改，请点右上角「课程安排」）",
             };
             Canvas.SetLeft(block, 4);
             Canvas.SetTop(block, bar.Top);
 
-            // 块内容：文字随块高自适应（两行 → 单行省略号 → 纯色块靠 ToolTip），点击任意位置进入编辑
+            // 块内容：文字随块高自适应（两行 → 单行省略号 → 纯色块靠 ToolTip）
             var label = BlockLabel(entry, bar.Height);
             if (label.Length > 0)
             {
@@ -263,11 +267,6 @@ public partial class SchedulePage : Page
                     VerticalAlignment = VerticalAlignment.Center,
                 };
             }
-            block.MouseLeftButtonUp += (_, e) =>
-            {
-                e.Handled = true;
-                OpenEntryInView(entry);
-            };
             canvas.Children.Add(block);
         }
         return canvas;
@@ -280,60 +279,18 @@ public partial class SchedulePage : Page
     private const double OneLineMinHeight = 13;
 
     /// <summary>
-    /// 按块高选择标签：够两行显示"课程名 + 时间段"，只够一行则合并为一行（超出省略号），
+    /// 按块高选择标签：够两行显示"时间段 + 时长"，只够一行则合并为一行（超出省略号），
     /// 细条（如相邻 10 分钟短课）不写文字，信息由 ToolTip 提供。
+    /// 课表没有科目名（v1.2 起由 LLM 判别），因此这里只显示时间。
     /// </summary>
     private static string BlockLabel(ScheduleEntry entry, double height)
     {
-        var range = $"{ScheduleEntry.FormatClock(entry.StartMin)}–{ScheduleEntry.FormatClock(entry.EndMin)}";
+        var range = entry.TimeRange;
         if (height >= TwoLineMinHeight)
-            return $"{entry.Course}\n{range}";
+            return $"{range}\n{entry.EndMin - entry.StartMin} 分钟";
         if (height >= OneLineMinHeight)
-            return $"{entry.Course} {range}";
+            return range;
         return "";
-    }
-
-    /// <summary>
-    /// 点击视图中的课程块 → 打开该条目的「编辑课表条目」对话框。
-    /// 保存 / 删除后立即写库并重绘视图（同一时间不重叠的校验由对话框完成）。
-    /// </summary>
-    private void OpenEntryInView(ScheduleEntry entry)
-    {
-        var dialog = new ScheduleEntryDialog(entry, entry.WeekdayIndex, entry.StartMin,
-            _entries, ClassNote.ViewModels.MainViewModel.DefaultCourses)
-        {
-            Owner = Window.GetWindow(this),
-        };
-        if (dialog.ShowDialog() != true)
-            return;
-
-        if (dialog.Deleted)
-        {
-            _entries.RemoveAll(x => x.Id == entry.Id);
-        }
-        else if (dialog.Result is { } result)
-        {
-            result.Id = entry.Id; // 保持 Id：调度器"当天已触发"记忆不错乱
-            _entries.RemoveAll(x => x.Id == entry.Id);
-            _entries.Add(result);
-        }
-        else
-        {
-            return;
-        }
-
-        try
-        {
-            LocalRepository.Instance.ReplaceScheduleEntries(_entries);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show($"保存课表失败：{ex.Message}", "保存失败",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
-        }
-        RenderWeekView();
-        UpdateSummary();
     }
 
     /// <summary>绘制小时刻度：刻度列显示标签，星期列只画浅色刻度线（偶数小时加深便于读数）。</summary>
@@ -376,12 +333,15 @@ public partial class SchedulePage : Page
         }
     }
 
-    /// <summary>同一课程稳定取同一颜色（按名称哈希取调色板）。</summary>
-    private static Color CourseColor(string course)
+    /// <summary>
+    /// 同一个时间段稳定取同一颜色（按 Id 的字节哈希取调色板）：改时间不会换色，
+    /// 重启应用后也还是同一个颜色（<see cref="Guid.GetHashCode"/> 每次进程启动会变，故不用它）。
+    /// </summary>
+    private static Color EntryColor(ScheduleEntry entry)
     {
-        var hash = 0;
-        foreach (var c in course ?? "")
-            hash = (hash * 31 + c) & 0x7FFFFFFF;
+        int hash = 0;
+        foreach (var b in entry.Id.ToByteArray())
+            hash = (hash * 31 + b) & 0x7FFFFFFF;
         var hex = CoursePalette[hash % CoursePalette.Length];
         return (Color)ColorConverter.ConvertFromString(hex);
     }
@@ -391,13 +351,14 @@ public partial class SchedulePage : Page
         var total = _entries.Count;
         var enabled = _entries.Count(e => e.Enabled);
         var weekCount = _entries.GroupBy(e => e.WeekdayIndex).Count();
-        // 时段外的课程（如早于 05:00 或晚于 22:00）定时触发照常，但不出现在锁定时间轴上
+        // 时段外的条目（如早于 05:00 或晚于 22:00）定时触发照常，但不出现在锁定时间轴上
         var outside = _entries.Count(e => e.EndMin <= RangeStart || e.StartMin >= RangeEnd);
         var outsideNote = outside > 0
-            ? $" 另有 {outside} 节在 05:00–22:00 之外（仍会定时触发，此处不显示）。"
+            ? $" 另有 {outside} 个时间段在 05:00–22:00 之外（仍会定时触发，此处不显示）。"
             : "";
         SummaryText.Text = total == 0
-            ? "暂无课程安排。点击右上角「课程安排」按钮添加每周固定课程，到点将自动开始录音。"
-            : $"共 {total} 节课程（已启用 {enabled} 节，覆盖 {weekCount} 天）。编辑请点右上角「课程安排」。{outsideNote}";
+            ? "暂无时间段。点击右上角「课程安排」添加每周固定的上课时间，到点将自动开始录音；是哪一科由 AI 在录音结束后判别。"
+            : $"共 {total} 个时间段（已启用 {enabled} 个，覆盖 {weekCount} 天）。编辑请点右上角「课程安排」。" +
+              "科目由 AI 按录音内容判别，无需填写。" + outsideNote;
     }
 }
