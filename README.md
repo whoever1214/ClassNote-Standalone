@@ -16,7 +16,7 @@
 
 | 文件 | 说明 |
 |------|------|
-| [`ClassNote-1.0.2-setup-x64.exe`](https://github.com/whoever1214/ClassNote-Standalone/releases/download/v1.0.2/ClassNote-1.0.2-setup-x64.exe) | Windows x64 安装程序（约 275 MB，**自包含运行时，免装 .NET**） |
+| [`ClassNote-1.2.0-setup-x64.exe`](https://github.com/whoever1214/ClassNote-Standalone/releases/download/v1.2.0/ClassNote-1.2.0-setup-x64.exe) | Windows x64 安装程序（约 275 MB，**自包含运行时，免装 .NET**） |
 
 **系统要求**
 
