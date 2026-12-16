@@ -103,7 +103,8 @@ public partial class MainPage : Page
     private void LlmHealthBadge_MouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         var settings = new SettingsWindow { Owner = Window.GetWindow(this) };
-        settings.ShowDialog();
+        if (settings.ShowDialog() == true)
+            OnSettingsSaved();
         // 保存设置后立即刷新一次状态
         _ = CheckLlmHealthAsync();
     }
@@ -113,8 +114,16 @@ public partial class MainPage : Page
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
         var settings = new SettingsWindow { Owner = Window.GetWindow(this) };
-        settings.ShowDialog();
+        if (settings.ShowDialog() == true)
+            OnSettingsSaved();
     }
+
+    /// <summary>
+    /// 设置保存后的联动（v1.2.1）：设置里也能改「开启定时记录」了，
+    /// 改完要立刻刷新托盘驻留状态（与课表页勾选框走同一条路径）。
+    /// </summary>
+    private void OnSettingsSaved()
+        => (Window.GetWindow(this) as ClassNote.MainWindow)?.OnScheduleSettingsSaved();
 
     /// <summary>请求跳转到「定时记录 · 每周课表」页面（由 MainWindow 处理实际导航）。</summary>
     private void ScheduleButton_Click(object sender, RoutedEventArgs e)

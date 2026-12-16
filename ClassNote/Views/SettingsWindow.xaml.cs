@@ -32,11 +32,14 @@ public partial class SettingsWindow : Window
 
     private static IReadOnlyList<string> _cachedModels = Array.Empty<string>();
 
-    /// <summary>当前界面上填写的 API Key（明文只在内存里，掩码框/明文框都同步到它）。</summary>
-    private string _apiKey = "";
+    /// <summary>
+    /// 已保存的 API Key（只用于"测试连接 / 拉取模型 / 留空保存"）。
+    /// **永不回显到输入框**（v1.2.1）：打开设置时 Key 输入框永远是空的，旁人看不到。
+    /// </summary>
+    private string _savedKey = "";
 
-    /// <summary>同步两个输入控件时抑制回调，避免互相触发。</summary>
-    private bool _syncingKeyBoxes;
+    /// <summary>用户这次在输入框里新填写的 Key（空 = 不改已保存的 Key；非空 = 覆盖）。</summary>
+    private string _typedKey = "";
 
     private readonly string[] _micIds;
     private readonly string[] _micNames;
@@ -53,10 +56,16 @@ public partial class SettingsWindow : Window
 
         var s = AppSettings.Instance.Snapshot();
         BaseUrlBox.Text = s.LlmBaseUrl;
-        _apiKey = s.LlmApiKey;
-        SyncKeyBoxes();
+        // 已保存的 Key 不回显到输入框（v1.2.1）：框是空的，留空保存 = 保持不变，重新填写 = 覆盖
+        _savedKey = s.LlmApiKey ?? "";
+        _typedKey = "";
+        ApiKeyBox.Password = "";
         ModelCombo.Text = s.LlmModel;
         TimeoutBox.Text = (s.LlmTimeoutSeconds > 0 ? s.LlmTimeoutSeconds : LlmService.DefaultTimeoutSeconds).ToString();
+        ScheduleEnabledCheck.IsChecked = s.ScheduleEnabled;
+        RefreshScheduleStateHint();
+        UpdateKeyState();
+        UpdateHttpWarning();
 
         // 设备枚举：麦克风（采集端点）与播放设备（回环来源）各自带"系统默认"占位项
         var audio = new AudioService();
@@ -125,61 +134,41 @@ public partial class SettingsWindow : Window
     private AudioSourceKind SelectedSource
         => (AudioSourceKind)Math.Max(0, SourceCombo.SelectedIndex);
 
-    // ── API Key 输入（掩码 / 明文双控件）──────────────────────
+    // ── API Key 输入（不回显；留空不改，重新填写覆盖）────────
 
-    /// <summary>当前填写的 API Key（去掉首尾空白）。</summary>
-    private string CurrentApiKey => (_apiKey ?? "").Trim();
+    /// <summary>
+    /// 当前用于「测试连接 / 拉取模型列表」的 Key：本次填了新的就用新的，否则用已保存的。
+    /// 输入框本身永远不回显已保存的 Key（见 <see cref="_savedKey"/> 的注释）。
+    /// </summary>
+    private string CurrentApiKey =>
+        (ApiKeyInput.Overrides(_typedKey) ? _typedKey : _savedKey).Trim();
 
     private string CurrentBaseUrl => (BaseUrlBox.Text ?? "").Trim();
 
-    /// <summary>把内存中的 Key 同步到两个输入控件（掩码框与明文框）。</summary>
-    private void SyncKeyBoxes()
+    private void ApiKeyBox_PasswordChanged(object sender, RoutedEventArgs e)
     {
-        _syncingKeyBoxes = true;
-        try
-        {
-            if (!string.Equals(ApiKeyMasked.Password, _apiKey, StringComparison.Ordinal))
-                ApiKeyMasked.Password = _apiKey;
-            if (!string.Equals(ApiKeyPlain.Text, _apiKey, StringComparison.Ordinal))
-                ApiKeyPlain.Text = _apiKey;
-        }
-        finally
-        {
-            _syncingKeyBoxes = false;
-        }
+        _typedKey = ApiKeyBox.Password ?? "";
+        UpdateKeyState();
     }
 
-    private void ApiKeyMasked_PasswordChanged(object sender, RoutedEventArgs e)
+    /// <summary>输入框下方那行"Key 状态"说明。</summary>
+    private void UpdateKeyState()
     {
-        if (_syncingKeyBoxes) return;
-        _apiKey = ApiKeyMasked.Password ?? "";
-    }
-
-    private void ApiKeyPlain_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        if (_syncingKeyBoxes) return;
-        _apiKey = ApiKeyPlain.Text ?? "";
-    }
-
-    /// <summary>
-    /// 「显示」勾选切换：默认只显示 ●●●，避免教室一体机投屏时旁人看到 Key。
-    /// 切换前先把两边内容对齐，避免"在掩码框里改了一半再点到明文框"丢字符。
-    /// </summary>
-    private void ShowKeyCheck_Changed(object sender, RoutedEventArgs e)
-    {
-        bool show = ShowKeyCheck.IsChecked == true;
-        SyncKeyBoxes();
-        ApiKeyMasked.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
-        ApiKeyPlain.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        if (show)
-        {
-            ApiKeyPlain.Focus();
-            ApiKeyPlain.CaretIndex = ApiKeyPlain.Text.Length;
-        }
+        if (ApiKeyInput.Overrides(_typedKey))
+            ApiKeyStateText.Text = "已填写新的 Key：点「确定」后会覆盖原来保存的 Key。";
+        else if (!string.IsNullOrEmpty(_savedKey))
+            ApiKeyStateText.Text = "已保存 API Key（出于安全不回显）。留空则保持不变；重新填写会覆盖它。";
         else
-        {
-            ApiKeyMasked.Focus();
-        }
+            ApiKeyStateText.Text = "尚未配置 API Key：填写后点「确定」保存。";
+    }
+
+    /// <summary>明文 http（非本机）时给出非阻塞提示：Key 会明文走网络。</summary>
+    private void UpdateHttpWarning()
+    {
+        if (BaseUrlHttpWarning == null) return;
+        BaseUrlHttpWarning.Visibility = ApiEndpointSecurity.IsPlainHttp(CurrentBaseUrl)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     // ── 模型列表 ─────────────────────────────────────────────
@@ -232,9 +221,6 @@ public partial class SettingsWindow : Window
         if (IsCacheValid() || _modelsLoading)
             return;
         if (string.IsNullOrWhiteSpace(CurrentBaseUrl) || string.IsNullOrWhiteSpace(CurrentApiKey))
-            return;
-        // 明文 http 的非本机地址直接不发起请求：连测试都不该把 Key 明文发出去
-        if (!ApiEndpointSecurity.IsSafe(CurrentBaseUrl))
             return;
         _autoFetchTimer.Stop();
         _autoFetchTimer.Start();
@@ -320,6 +306,8 @@ public partial class SettingsWindow : Window
 
     private void BaseUrlBox_LostFocus(object sender, RoutedEventArgs e) => ScheduleAutoFetch();
 
+    private void BaseUrlBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateHttpWarning();
+
     private void ApiKeyBox_LostFocus(object sender, RoutedEventArgs e) => ScheduleAutoFetch();
 
     // ── 录音设置 ─────────────────────────────────────────────
@@ -357,6 +345,29 @@ public partial class SettingsWindow : Window
                 "仅采集麦克风：教室现场人声。需要同时录下设备外放的声音时，请改选「仅系统声音」或「麦克风和系统声音」。",
         };
         RecordingTipText.Text += " 录音全程在本地完成，不会上传到任何服务器。";
+    }
+
+    // ── 定时记录（v1.2.1：设置里也能设，不再只有一个说明标题）──────────
+
+    /// <summary>显示当前已保存的时间段概况（编辑器保存后立即刷新）。</summary>
+    private void RefreshScheduleStateHint()
+    {
+        var entries = LocalRepository.Instance.ListScheduleEntries();
+        var enabled = entries.Count(e => e.Enabled);
+        ScheduleStateHint.Text = entries.Count == 0
+            ? "暂无时间段：点上面按钮添加（保存课表立即生效，不需要关闭本窗口）。"
+            : $"已保存 {entries.Count} 个时间段（启用 {enabled} 个）。点上面按钮修改；改完点「保存课表」立即生效。";
+    }
+
+    /// <summary>「编辑时间段（课程安排）…」：直接打开课表编辑器（与主界面「定时记录」页是同一个编辑器）。</summary>
+    private void OpenScheduleEditorButton_Click(object sender, RoutedEventArgs e)
+    {
+        var editor = new ScheduleEditorWindow(LocalRepository.Instance.ListScheduleEntries())
+        {
+            Owner = this,
+        };
+        editor.ShowDialog();
+        RefreshScheduleStateHint();   // 取消/保存都刷新：期间可能改过
     }
 
     // ── 截图素材形态（v1.2）────────────────────────────────────
@@ -432,11 +443,11 @@ public partial class SettingsWindow : Window
             }
         }
 
-        // 明文 http 的非本机地址：Key 会以明文走网络，直接不允许保存
+        // 明文 http 也放行（v1.2.1）：只拦住格式明显写错的地址（缺协议 / 非 http(s) / 内嵌账号密码）
         var unsafeReason = ApiEndpointSecurity.Validate(CurrentBaseUrl);
         if (unsafeReason != null)
         {
-            MessageBox.Show(unsafeReason, "API 地址不安全", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(unsafeReason, "API 地址无效", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -457,7 +468,8 @@ public partial class SettingsWindow : Window
 
         AppSettings.Instance.Update(s =>
         {
-            s.LlmApiKey = CurrentApiKey;
+            // Key：输入框留空 = 保持已保存的 Key；重新填写 = 覆盖（v1.2.1，见 ApiKeyInput）
+            s.LlmApiKey = ApiKeyInput.Resolve(ApiKeyBox.Password, _savedKey);
             s.LlmBaseUrl = CurrentBaseUrl;
             s.LlmModel = (ModelCombo.Text ?? "").Trim();
             s.LlmTimeoutSeconds = timeout;
@@ -472,6 +484,7 @@ public partial class SettingsWindow : Window
             s.VisionMaxImagesPerNote = ParsedVisionOptions().MaxImages;
             s.VisionMaxEdgePx = ParsedVisionOptions().MaxEdgePx;
             s.TouchOptimizations = TouchOptimizationsCheck.IsChecked == true;
+            s.ScheduleEnabled = ScheduleEnabledCheck.IsChecked == true;
         });
         DialogResult = true;
     }

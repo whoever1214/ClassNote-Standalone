@@ -97,33 +97,26 @@
 
                         <TextBlock Text="API 基础地址（OpenAI 兼容，默认 DeepSeek）" FontSize="12"
                                    Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
-                        <TextBox x:Name="BaseUrlBox" Margin="0,0,0,14" LostFocus="BaseUrlBox_LostFocus" />
+                        <TextBox x:Name="BaseUrlBox" Margin="0,0,0,4"
+                                 LostFocus="BaseUrlBox_LostFocus" TextChanged="BaseUrlBox_TextChanged" />
+                        <!-- 明文 http 的风险非阻塞提示（v1.2.1：允许 http，但要说清 Key 会明文上网） -->
+                        <TextBlock x:Name="BaseUrlHttpWarning" Visibility="Collapsed"
+                                   FontSize="11" Foreground="{StaticResource DangerBrush}"
+                                   TextWrapping="Wrap" Margin="2,0,0,10"
+                                   Text="当前是明文 http 地址：API Key 会随请求以明文在网络上传输（请求头 Authorization: Bearer），请只在可信网络里使用。" />
 
                         <TextBlock Text="LLM API Key" FontSize="12"
                                    Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
-                        <!-- 默认掩码显示：教室一体机 / 投屏时旁人看不到 Key。
-                             「显示」勾选后切到明文输入框（两个控件内容由 code-behind 同步）。 -->
-                        <Grid Margin="0,0,0,4">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <Grid Grid.Column="0">
-                                <PasswordBox x:Name="ApiKeyMasked" PasswordChar="●"
-                                             LostFocus="ApiKeyBox_LostFocus"
-                                             PasswordChanged="ApiKeyMasked_PasswordChanged" />
-                                <TextBox x:Name="ApiKeyPlain" Visibility="Collapsed"
-                                         LostFocus="ApiKeyBox_LostFocus"
-                                         TextChanged="ApiKeyPlain_TextChanged" />
-                            </Grid>
-                            <CheckBox x:Name="ShowKeyCheck" Grid.Column="1" Content="显示" FontSize="12"
-                                      VerticalAlignment="Center" Margin="10,0,0,0"
-                                      Checked="ShowKeyCheck_Changed" Unchecked="ShowKeyCheck_Changed"
-                                      ToolTip="勾选后以明文显示 Key（默认掩码，避免旁人看到）" />
-                        </Grid>
+                        <!-- 已保存的 Key 从不回显到输入框（打开设置时这里是空的）：教室一体机 / 投屏时旁人看不到。
+                             留空 = 保持已保存的 Key；重新填写 = 覆盖它（v1.2.1）。 -->
+                        <PasswordBox x:Name="ApiKeyBox" PasswordChar="●"
+                                     LostFocus="ApiKeyBox_LostFocus"
+                                     PasswordChanged="ApiKeyBox_PasswordChanged" />
+                        <TextBlock x:Name="ApiKeyStateText" FontSize="11" Foreground="{StaticResource TextHintBrush}"
+                                   TextWrapping="Wrap" Margin="2,6,0,4" />
                         <TextBlock FontSize="11" Foreground="{StaticResource TextHintBrush}"
-                                   TextWrapping="Wrap" Margin="2,6,0,14"
-                                   Text="Key 以 Windows DPAPI（当前用户 + 本应用专属熵）加密保存，磁盘上不是明文；也只会发给上面填写的地址。" />
+                                   TextWrapping="Wrap" Margin="2,0,0,14"
+                                   Text="Key 以 Windows DPAPI（当前用户 + 本应用专属熵）加密保存，磁盘上不是明文；也只会发给上面填写的地址。保存后输入框会清空，不会再显示 Key。" />
 
                         <Grid Margin="0,0,0,6">
                             <TextBlock Text="模型名称" FontSize="12"
@@ -203,6 +196,29 @@
 
                         <Rectangle Height="1" Fill="{StaticResource BorderBrush}" Margin="0,4,0,16" />
 
+                        <TextBlock Text="定时记录（课表自动录音）" FontSize="12"
+                                   Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
+                        <!-- v1.2.1：这里以前只有一段说明文字，用户在「设置」里根本设不了定时记录（bug）。
+                             现在把总开关 + 时间段编辑入口都放到这里（与主界面「定时记录」页共用同一份设置）。 -->
+                        <CheckBox x:Name="ScheduleEnabledCheck" FontSize="12"
+                                  Content="开启定时记录（到点自动开始录音、下课自动结束）"
+                                  VerticalAlignment="Center" Margin="0,0,0,8" />
+                        <Button x:Name="OpenScheduleEditorButton" Style="{StaticResource GhostButtonStyle}"
+                                Height="32" Padding="14,0" HorizontalAlignment="Left"
+                                Click="OpenScheduleEditorButton_Click"
+                                ToolTip="打开课表编辑器：添加 / 修改 / 删除每周固定的时间段（不需要填科目）">
+                            <TextBlock Text="编辑时间段（课程安排）…" FontSize="12" />
+                        </Button>
+                        <TextBlock x:Name="ScheduleStateHint" FontSize="11" Foreground="{StaticResource TextHintBrush}"
+                                   TextWrapping="Wrap" Margin="2,8,0,6" />
+                        <TextBlock x:Name="ScheduleSourceHint" FontSize="11" Foreground="{StaticResource TextHintBrush}"
+                                   TextWrapping="Wrap" Margin="2,0,0,0" />
+                        <TextBlock FontSize="11" Foreground="{StaticResource TextHintBrush}"
+                                   TextWrapping="Wrap" Margin="2,4,0,14"
+                                   Text="「开启定时记录」在主界面「定时记录」页也有同一个开关，改哪边都一样。" />
+
+                        <Rectangle Height="1" Fill="{StaticResource BorderBrush}" Margin="0,4,0,16" />
+
                         <TextBlock Text="课堂占用（录音期间能借多少 CPU 来提前转写）" FontSize="12"
                                    Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
                         <ComboBox x:Name="ClassroomTranscriptionCombo" Margin="0,0,0,4" />
@@ -228,11 +244,6 @@
                                    Text="开启后：列表支持单指拖动滚动、滚动条与菜单项加大；并且「按住 0.55 秒」等同于鼠标右键（Windows 10 桌面模式下系统不会自己把长按当右键，关掉后触摸屏将无法唤出右键菜单）。" />
 
                         <Rectangle Height="1" Fill="{StaticResource BorderBrush}" Margin="0,4,0,16" />
-
-                        <TextBlock Text="定时记录（课表自动录音）" FontSize="12"
-                                   Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,6" />
-                        <TextBlock x:Name="ScheduleSourceHint" FontSize="11" Foreground="{StaticResource TextHintBrush}"
-                                   TextWrapping="Wrap" Margin="2,0,0,0" />
 
                         <Border Background="{StaticResource PrimaryLightBrush}" CornerRadius="10"
                                 Padding="14,10" Margin="0,18,0,4">

@@ -13,13 +13,14 @@ namespace ClassNote.Views;
 /// 时间一律**下拉选择**，且**小时与分钟分开选**：
 /// · 触摸一体机上用软键盘敲 "08:00" 很痛苦，下拉点几下就好；
 /// · 手输会产生 `8:5`、`8.00`、`0800` 这类脏数据，还要靠解析与报错兜着；
-/// · 小时/分钟分开后，每个下拉只有 24 / 12 项——比"一整个时间列表（289 项）"好翻得多。
+/// · 小时/分钟分开后，每个下拉只有 24 / 60 项——比"一整个时间列表（1440 项）"好翻得多。
+/// v1.2.1 起分钟按**每分钟一档**（00–59），不再限制 5 分钟倍数。
 /// 保存时只校验时间先后与同一星期内不重叠。
 /// </summary>
 public partial class ScheduleEntryDialog : Window
 {
-    /// <summary>分钟下拉的步进（分钟）。课表时间实践上都落在 5 分钟的整数倍上。</summary>
-    private const int MinuteStep = 5;
+    /// <summary>分钟下拉的步进（分钟）：v1.2.1 起每 1 分钟一项（00–59）。</summary>
+    private const int MinuteStep = 1;
 
     /// <summary>默认新条目时长（分钟），保持既有"一节 45 分钟"的习惯。</summary>
     private const int DefaultDurationMinutes = 45;
@@ -28,7 +29,7 @@ public partial class ScheduleEntryDialog : Window
     private readonly List<ScheduleEntry> _existing;
     private readonly string[] _weekdays;
 
-    /// <summary>分钟候选（5 分钟一档；历史值不在档位上时会被补进来，见 <see cref="EnsureOption"/>）。</summary>
+    /// <summary>分钟候选（每 1 分钟一档即 00–59；历史值不在档位上时会被补进来，见 <see cref="EnsureOption"/>）。</summary>
     private readonly List<int> _minuteOptions;
 
     /// <summary>小时候选：开始 00–23；结束 00–24（24 = 24:00 下课）。</summary>
@@ -74,7 +75,8 @@ public partial class ScheduleEntryDialog : Window
             end = Math.Min(1440, start + DefaultDurationMinutes);
         }
 
-        // 老数据可能不在 5 分钟网格上（旧版本是手输的）：把原值补进分钟候选，绝不悄悄改动已存时间
+        // 老数据可能不在网格上（旧版本是手输的）：把原值补进分钟候选，绝不悄悄改动已存时间
+        // （v1.2.1 起分钟每分钟一项，这段在常规数据上已是空操作，留下作防御）
         EnsureOption(_minuteOptions, start % 60);
         EnsureOption(_minuteOptions, end % 60);
 
@@ -116,11 +118,11 @@ public partial class ScheduleEntryDialog : Window
         EndMinuteBox.ItemsSource = _minuteOptions.Select(m => m.ToString("00")).ToList();
     }
 
-    /// <summary>把任意分钟数向上取整到 5 分钟网格。</summary>
+    /// <summary>把任意分钟数向上取整到分钟网格（MinuteStep 现在为 1，等价于按原值）。</summary>
     private static int RoundUpToStep(int minutes)
     {
         minutes = Math.Clamp(minutes, 0, 1439);
-        return Math.Min(1435, (minutes + MinuteStep - 1) / MinuteStep * MinuteStep);
+        return Math.Min(1440 - MinuteStep, (minutes + MinuteStep - 1) / MinuteStep * MinuteStep);
     }
 
     // ── 选择与联动 ───────────────────────────────────────

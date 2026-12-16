@@ -123,6 +123,21 @@ public static class Program
         RenderHostWindow(new SettingsWindow(), Path.Combine(outDir, "m4c-settings-ocr.png"), 600, 620,
             inspect: null, postShow: SelectTab(2));
 
+        // 4.1 v1.2.1 检查：设置里能设定时记录（总开关 + 时间段编辑入口），API Key 输入框不回显
+        var settingsProbe = new SettingsWindow();
+        Console.WriteLine($"[check] settings-schedule-controls=" +
+                          $"{(settingsProbe.FindName("ScheduleEnabledCheck") != null && settingsProbe.FindName("OpenScheduleEditorButton") != null)} " +
+                          $"(expect True：设置里能设定时记录)");
+        var apiKeyBoxProbe = settingsProbe.FindName("ApiKeyBox") as PasswordBox;
+        Console.WriteLine($"[check] settings-apikey-box-empty=" +
+                          $"{(apiKeyBoxProbe != null && apiKeyBoxProbe.Password.Length == 0)} " +
+                          $"(expect True：已保存的 Key 不回显)");
+        Console.WriteLine($"[check] settings-apikey-legacy-reveal-removed=" +
+                          $"{(settingsProbe.FindName("ShowKeyCheck") == null && settingsProbe.FindName("ApiKeyPlain") == null)} " +
+                          $"(expect True)");
+        Console.WriteLine($"[check] settings-apikey-state='{(settingsProbe.FindName("ApiKeyStateText") as TextBlock)?.Text}'");
+        Console.WriteLine($"[check] settings-schedule-state='{(settingsProbe.FindName("ScheduleStateHint") as TextBlock)?.Text}'");
+
         // 5. RecordingSetupWindow
         var setupAudio = new AudioService();
         var setupMics = setupAudio.GetInputDevices();
@@ -190,6 +205,9 @@ public static class Program
                               $"(expect 08:00–08:45)");
             Console.WriteLine($"[check] add-dialog-time-is-dropdown={ReadTimeIsDropdown(addDialog)} " +
                               $"(expect True：小时/分钟都只能下拉选择)");
+            Console.WriteLine($"[check] add-dialog-minute-options=" +
+                              $"{((addDialog.FindName("StartMinuteBox") as ComboBox)?.Items.Count ?? -1)} " +
+                              $"(expect 60：每 1 分钟一档)");
             Console.WriteLine($"[check] add-dialog-has-course-box=" +
                               $"{addDialog.FindName("CourseBox") != null} (expect False：课表不填科目)");
             Console.WriteLine($"[check] add-dialog-combo-arrows-visible=" +

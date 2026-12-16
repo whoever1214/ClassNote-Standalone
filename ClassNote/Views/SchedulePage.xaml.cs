@@ -43,6 +43,9 @@ public partial class SchedulePage : Page
     private readonly List<ScheduleEntry> _entries = new();
     private readonly string[] _weekdayNames = ScheduleEntry.Weekdays;
 
+    /// <summary>构造函数里把设置回填到勾选框时置位：此时不应触发"保存设置"。</summary>
+    private bool _initializing;
+
     /// <summary>请求返回主页（由 MainWindow 订阅并导航）。</summary>
     public event EventHandler? BackRequested;
 
@@ -52,8 +55,16 @@ public partial class SchedulePage : Page
         _entries.AddRange(LocalRepository.Instance.ListScheduleEntries());
 
         var settings = AppSettings.Instance.Snapshot();
-        MasterToggle.IsChecked = settings.ScheduleEnabled;
-        LaunchToggle.IsChecked = settings.ScheduleLaunchAtStartup;
+        _initializing = true;
+        try
+        {
+            MasterToggle.IsChecked = settings.ScheduleEnabled;
+            LaunchToggle.IsChecked = settings.ScheduleLaunchAtStartup;
+        }
+        finally
+        {
+            _initializing = false;
+        }
 
         UpdateMasterHint();
         UpdateSummary();
@@ -77,7 +88,22 @@ public partial class SchedulePage : Page
 
     private void MasterToggle_Changed(object sender, RoutedEventArgs e)
     {
-        AppSettings.Instance.Update(s => s.ScheduleEnabled = MasterToggle.IsChecked == true);
+        if (_initializing)
+            return;
+        bool on = MasterToggle.IsChecked == true;
+        try
+        {
+            AppSettings.Instance.Update(s => s.ScheduleEnabled = on);
+        }
+        catch (Exception ex)
+        {
+            // 保存失败必须说清楚：否则勾选框看着打了勾，下次打开又变回去（表现为"设了没用"）
+            MessageBox.Show(
+                $"无法保存「开启定时记录」：{ex.Message}\n" +
+                "（设置文件 settings.json 可能被占用或没有写权限）",
+                "保存失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetCheckSilently(MasterToggle, !on, MasterToggle_Changed);
+        }
         // 通知主窗口刷新托盘驻留（开启定时记录后关闭主窗口应驻留托盘）
         (Application.Current.MainWindow as ClassNote.MainWindow)?.RefreshTrayResident();
         UpdateMasterHint();
@@ -93,17 +119,26 @@ public partial class SchedulePage : Page
 
     private void LaunchToggle_Changed(object sender, RoutedEventArgs e)
     {
+        if (_initializing)
+            return;
         var on = LaunchToggle.IsChecked == true;
-        AppSettings.Instance.Update(s => s.ScheduleLaunchAtStartup = on);
+        try
+        {
+            AppSettings.Instance.Update(s => s.ScheduleLaunchAtStartup = on);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                $"无法保存「开机自启」设置：{ex.Message}\n（设置文件 settings.json 可能被占用或没有写权限）",
+                "保存失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetCheckSilently(LaunchToggle, !on, LaunchToggle_Changed);
+            return;
+        }
         var ok = StartupRegistrar.Apply(on);
         if (!ok)
         {
             // 回滚 UI 勾选态，提示用户：开机自启可能被系统策略/权限阻止
-            LaunchToggle.Checked -= LaunchToggle_Changed;
-            LaunchToggle.Unchecked -= LaunchToggle_Changed;
-            LaunchToggle.IsChecked = StartupRegistrar.IsRegistered();
-            LaunchToggle.Checked += LaunchToggle_Changed;
-            LaunchToggle.Unchecked += LaunchToggle_Changed;
+            SetCheckSilently(LaunchToggle, StartupRegistrar.IsRegistered(), LaunchToggle_Changed);
 
             MessageBox.Show(
                 on
@@ -113,6 +148,16 @@ public partial class SchedulePage : Page
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
+    }
+
+    /// <summary>改勾选状态但不触发联动回调（临时退订 → 改值 → 重新订阅）。</summary>
+    private static void SetCheckSilently(CheckBox box, bool value, RoutedEventHandler handler)
+    {
+        box.Checked -= handler;
+        box.Unchecked -= handler;
+        box.IsChecked = value;
+        box.Checked += handler;
+        box.Unchecked += handler;
     }
 
     // ── 课程安排（唯一编辑入口）──────────────────────────────
